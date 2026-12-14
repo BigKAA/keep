@@ -193,7 +193,6 @@ interface GenerateAlertTableColsArg {
   additionalColsToGenerate?: string[];
   isCheckboxDisplayed?: boolean;
   isMenuDisplayed?: boolean;
-  setNoteModalAlert?: (alert: AlertDto) => void;
   setCommentsModalAlert?: (alert: AlertDto) => void;
   setTicketModalAlert?: (alert: AlertDto) => void;
   setRunWorkflowModalAlert?: (alert: AlertDto) => void;
@@ -210,7 +209,6 @@ export const useAlertTableCols = (
     additionalColsToGenerate = [],
     isCheckboxDisplayed,
     isMenuDisplayed,
-    setNoteModalAlert,
     setCommentsModalAlert,
     setTicketModalAlert,
     setRunWorkflowModalAlert,
@@ -254,7 +252,6 @@ export const useAlertTableCols = (
     setDismissModalAlert,
     setChangeStatusAlert,
     setTicketModalAlert,
-    setNoteModalAlert,
     setCommentsModalAlert,
   });
   alertMenuPropsRef.current = {
@@ -264,7 +261,6 @@ export const useAlertTableCols = (
     setDismissModalAlert,
     setChangeStatusAlert,
     setTicketModalAlert,
-    setNoteModalAlert,
     setCommentsModalAlert,
   };
   const renderAlertMenuCell = useCallback(
@@ -280,7 +276,6 @@ export const useAlertTableCols = (
           setDismissModalAlert={props.setDismissModalAlert}
           setChangeStatusAlert={props.setChangeStatusAlert}
           setTicketModalAlert={props.setTicketModalAlert}
-          setNoteModalAlert={props.setNoteModalAlert}
           setCommentsModalAlert={props.setCommentsModalAlert}
         />
       );

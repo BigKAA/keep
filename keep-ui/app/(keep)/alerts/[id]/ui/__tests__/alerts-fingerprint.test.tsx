@@ -65,10 +65,6 @@ jest.mock("@/features/alerts/alert-assign-ticket", () => ({
   AlertAssignTicketModal: () => null,
 }));
 
-jest.mock("@/features/alerts/alert-note", () => ({
-  AlertNoteModal: () => null,
-}));
-
 jest.mock("@/features/alerts/alert-call-provider-method", () => ({
   AlertMethodModal: () => null,
 }));
