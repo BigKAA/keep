@@ -3,6 +3,48 @@
 All notable changes to this fork (BigKAA/keep) are documented in this file.
 Upstream changes are documented at https://github.com/keephq/keep/releases.
 
+## [0.55.0-bk-0.2] - 2026-12-14
+
+Fork main synced with upstream main at 1dd6a9f1 (2026-12-14): upstream
+v0.55.0 plus the 17 commits upstream has not released yet. No fork-specific
+code changes - pure upstream catch-up.
+
+### Added
+- All upstream main changes from v0.55.0 to 1dd6a9f1, notably:
+  - OIDC: predefined roles are listed in the UI (keephq/keep#7012); the
+    empty-group fix and KEEP_OIDC_AUTO_CREATE_USER handling (keephq/keep#6919)
+    were already in 0.55.0-bk-0.1
+  - Keycloak: sign-in is rejected when the user has no Keep role
+    (keephq/keep#6979)
+  - keep-ui runs on Node 24 and a patched Next.js (keephq/keep#6970)
+  - correlation rules provisioned at startup (keephq/keep#7003); alert labels
+    shown in the alert sidebar (keephq/keep#6907)
+  - workflow fixes: secrets loaded on run (#6911), secret names trimmed on
+    write (#6918), kubernetes _notify action arguments declared for the
+    editor (#6921)
+  - enrichment fixes: mapping executions tracked by database alert id
+    (#6980), extraction rule by id with a JSON-safe event id (#6923)
+  - incidents: several incidents merged on one database connection (#6974)
+  - providers: request timeouts for Mattermost and VictoriaMetrics (#6982)
+  - Grafana/Alertmanager: only a past endsAt marks pulled alerts resolved
+    (#6993); CEL queries fixed for unlinked alerts (#6997)
+  - configurable API binding and workers (keephq/keep#6967)
+
+### Changed
+- README "Fork additions" section re-applied on the new base (the dephealth
+  provider still lives on the feature/dephealth-provider branch,
+  keephq/keep#6840)
+- GitHub Actions workflow definitions removed again on the new base (CI
+  belongs to upstream)
+
+### Fixed
+- N/A
+
+### Security
+- No default role on unmatched OIDC groups (unchanged from 0.55.0-bk-0.1,
+  now also covering the upstream Keycloak role check from #6979); keep-ui
+  base image moved to Node 24 with a patched Next.js (#6970)
+
 ## [0.55.0-bk-0.1] - 2026-11-08
 
 Based on upstream v0.55.0. The fork's generic OIDC module and the docs
@@ -40,8 +82,8 @@ generic OIDC authentication module; no other changes from 0.54.3-bk-0.2
 
 ### Added
 - Generic OIDC authentication (`AUTH_TYPE=OIDC`): single sign-on against any
-  standards-compliant OpenID Connect provider — Dex, Authentik, Zitadel,
-  Authelia, Kanidm, Keycloak without an EE license, and similar
+  standards-compliant OpenID Connect provider (Dex, Authentik, Zitadel,
+  Authelia, Kanidm, Keycloak without an EE license), and similar
   - backend: RS256 bearer verification via provider JWKS with cached
     discovery (`keep issue #6781` lesson), configurable token type (id_token
     by default, aud=client_id per the OIDC spec), configurable groups claim
@@ -68,7 +110,7 @@ generic OIDC authentication module; no other changes from 0.54.3-bk-0.2
 Topology UI refinements from lab feedback; backend unchanged from 0.54.3-bk-0.1.
 
 ### Changed
-- Topology UI: the node alert badge counts firing alerts only — resolved
+- Topology UI: the node alert badge counts firing alerts only; resolved
   alerts no longer badge a node (consistent with border colors and cascade
   warnings; keephq/keep#6838, comment on keephq/keep#6836)
 - Topology UI: legend moved to the top-left corner (bottom-left overlapped
@@ -92,8 +134,9 @@ Based on upstream keep v0.54.3 (+4 commits on main at fork time, fe5c8964).
   protocols (keephq/keep#6840, issue keephq/keep#6835)
 - Topology UI: service nodes colored by highest firing alert severity with a
   legend (keephq/keep#6838, issue keephq/keep#6839)
-- Topology UI: cascade warnings — `⚠ N` badge on services affected by down
-  critical dependencies, cycle-safe (keephq/keep#6842, issue keephq/keep#6841)
+- Topology UI: cascade warnings shown as a warning-count badge on services
+  affected by down critical dependencies, cycle-safe (keephq/keep#6842,
+  issue keephq/keep#6841)
 
 ### Fixed
 - Topology UI: alert badges never rendered on topology nodes because
