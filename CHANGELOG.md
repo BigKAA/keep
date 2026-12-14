@@ -3,6 +3,48 @@
 All notable changes to this fork (BigKAA/keep) are documented in this file.
 Upstream changes are documented at https://github.com/keephq/keep/releases.
 
+## [0.55.0-bk-0.3-rc1] - 2026-12-14
+
+Release candidate: threaded alert comments on top of the 0.55.0-bk-0.2 base
+(same upstream commit 1dd6a9f1). Pending customer acceptance; the final
+0.55.0-bk-0.3 follows approval.
+
+### Added
+- Alert comments: a discussion thread per alert, tied to (tenant_id,
+  fingerprint) and persisted across alert re-arrivals
+  - API: GET/POST /alerts/{fingerprint}/comments - pagination (limit 1..200,
+    offset), ascending order, 400 on empty or >4096 chars, 404 on an unknown
+    fingerprint; comments are append-only AlertAudit records (action=COMMENT,
+    no disposal on new alerts); pusher event alert-comment on
+    private-{tenant_id}
+  - AlertDto.comments_count on the three alert feed routes (single grouped
+    COUNT bounded to the batch fingerprints; opt-in flag, other call sites
+    unaffected)
+  - UI: Comments icon in the alert row actions (gray = no comments, green =
+    has comments, tooltip "Comments (N)", live update without reload);
+    thread modal modeled on incident activity - loading/empty/error states,
+    Ctrl/Cmd+Enter submit, plain-text rendering (XSS-safe), legacy "note"
+    audit entries shown with their prefix stripped for display
+  - Comments also appear in the existing alert timeline sidebar (FR-09 of
+    the spec, zero extra backend work)
+  - Auth: read:alert scope on both endpoints, so the NOC role can comment;
+    NO_AUTH records the existing single-tenant email
+- Tests: 15 backend cases (tests/test_alert_comments.py) and 4 UI cases;
+  accepted on the k3s stand with OIDC roles admin/noc (multi-author threads,
+  same-fingerprint re-arrival, timeline, live icon color)
+
+### Changed
+- N/A
+
+### Fixed
+- N/A
+
+### Security
+- No default role on unmatched OIDC groups (unchanged from 0.55.0-bk-0.1);
+  comment text is stored raw and rendered as plain text; strict tenant
+  isolation on every comment query; the grouped count query is bounded to
+  the batch fingerprints
+
 ## [0.55.0-bk-0.2] - 2026-12-14
 
 Fork main synced with upstream main at 1dd6a9f1 (2026-12-14): upstream
