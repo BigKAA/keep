@@ -19,7 +19,6 @@ interface Props {
   preset: Preset;
   isAsyncLoading: boolean;
   setTicketModalAlert: (alert: AlertDto | null) => void;
-  setNoteModalAlert: (alert: AlertDto | null) => void;
   setCommentsModalAlert: (alert: AlertDto | null) => void;
   setRunWorkflowModalAlert: (alert: AlertDto | null) => void;
   setDismissModalAlert: (alert: AlertDto[] | null) => void;
@@ -38,7 +37,6 @@ export default function AlertTableTabPanelServerSide({
   facetsPanelRefreshToken,
   isAsyncLoading,
   setTicketModalAlert,
-  setNoteModalAlert,
   setCommentsModalAlert,
   setRunWorkflowModalAlert,
   setDismissModalAlert,
@@ -74,7 +72,6 @@ export default function AlertTableTabPanelServerSide({
       preset.name !== "deleted" && preset.name !== "dismissed",
     isMenuDisplayed: true,
     setTicketModalAlert: setTicketModalAlert,
-    setNoteModalAlert: setNoteModalAlert,
     setCommentsModalAlert: setCommentsModalAlert,
     setRunWorkflowModalAlert: setRunWorkflowModalAlert,
     setDismissModalAlert: setDismissModalAlert,

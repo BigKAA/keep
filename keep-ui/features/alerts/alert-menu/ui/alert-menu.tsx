@@ -40,7 +40,6 @@ import { clsx } from "clsx";
 import { useWorkflowExecutions } from "@/entities/workflow-executions/model/useWorkflowExecutions";
 import { format } from "date-fns";
 import { TbCodeDots, TbTicket } from "react-icons/tb";
-import { RiStickyNoteAddLine, RiStickyNoteLine } from "react-icons/ri";
 import { useAlertRowStyle } from "@/entities/alerts/model";
 import {
   ImagePreviewTooltip,
@@ -51,7 +50,6 @@ import { useConfig } from "@/utils/hooks/useConfig";
 
 interface Props {
   alert: AlertDto;
-  setNoteModalAlert?: (alert: AlertDto) => void;
   setCommentsModalAlert?: (alert: AlertDto) => void;
   setTicketModalAlert?: (alert: AlertDto) => void;
   setRunWorkflowModalAlert?: (alert: AlertDto) => void;
@@ -75,7 +73,6 @@ interface MenuItem {
 
 export function AlertMenu({
   alert,
-  setNoteModalAlert,
   setCommentsModalAlert,
   setTicketModalAlert,
   setRunWorkflowModalAlert,
@@ -112,7 +109,6 @@ export function AlertMenu({
   const {
     url,
     generatorURL,
-    note,
     ticket_url: ticketUrl,
     ticket_status: ticketStatus,
     playbook_url,
@@ -347,23 +343,6 @@ export function AlertMenu({
           tooltip="View Playbook"
           icon={() => (
             <Icon icon={BookOpenIcon} className="w-4 h-4 text-gray-500" />
-          )}
-        />
-      )}
-      {setNoteModalAlert && (
-        <Button
-          variant="light"
-          onClick={(e) => {
-            e.stopPropagation();
-            setNoteModalAlert(alert);
-          }}
-          className={actionIconButtonClassName}
-          tooltip={note ? "Edit Note" : "Add Note"}
-          icon={() => (
-            <Icon
-              icon={note ? RiStickyNoteLine : RiStickyNoteAddLine}
-              className={`w-4 h-4 ${note ? "text-green-500" : "text-gray-500"}`}
-            />
           )}
         />
       )}
