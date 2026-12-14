@@ -3,6 +3,48 @@
 All notable changes to this fork (BigKAA/keep) are documented in this file.
 Upstream changes are documented at https://github.com/keephq/keep/releases.
 
+## [0.55.0-bk-0.3-rc3] - 2026-12-14
+
+Second release candidate (supersedes rc1/rc2 intermediates): comments move
+from the audit journal to a dedicated `alertcomment` table with full
+edit/delete semantics. Note feature (ephemeral "Add note") is rejected by
+the customer and removed from the fork UI; the backend endpoint stays
+dormant pending the upstream deprecation decision.
+
+### Added
+- Dedicated `alertcomment` table (migration alert_comment_table, pure
+  CREATE TABLE; applied automatically on keep-api startup): id, tenant_id,
+  fingerprint, comment, user_id (author), created_at, edited_at
+- Edit with an "(edited)" marker: PATCH /alerts/{fingerprint}/comments/{id}
+  sets edited_at; the marker shows the fact of editing and the time of the
+  LAST edit; per-edit history (who, when, which text) is kept in the
+  alertaudit echo (action COMMENT_EDIT)
+- Delete with a two-step UI confirm: DELETE
+  /alerts/{fingerprint}/comments/{id}, audit echo UNCOMMENT
+- Rights: only the comment author or an admin can edit/delete (403
+  otherwise); noc moderates nothing but owns everything of their own;
+  NO_AUTH sessions are admin by design
+- comments_count is now counted from the alertcomment table (still one
+  grouped query, bounded to the batch fingerprints)
+
+### Changed
+- Timeline integration kept via the audit echo: every create/edit/delete
+  appends an audit row, so the alert sidebar timeline shows "a comment was
+  added/edited/removed" events with authors
+- The legacy "note" flow is no longer surfaced in the UI (comments replace
+  it); existing note enrichments keep their disposal behavior
+
+### Fixed
+- PATCH returned 500 on every call (detached ORM instance) - caught by the
+  test suite before release
+- Dual-write of comment + audit echo made atomic (single transaction per
+  request)
+
+### Security
+- No default role on unmatched OIDC groups (unchanged); comment text is
+  rendered as plain text; strict tenant isolation on every comment query;
+  rights are enforced server-side (403) and mirrored in the UI
+
 ## [0.55.0-bk-0.3-rc1] - 2026-12-14
 
 Release candidate: threaded alert comments on top of the 0.55.0-bk-0.2 base
