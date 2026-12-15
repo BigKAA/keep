@@ -24,6 +24,45 @@ rc4.
 - Workflow secrets: names that collide after whitespace normalization
   ("TOKEN" and "TOKEN ") return 400 instead of silently overwriting
 
+## [0.55.0-bk-0.3-rc4] - 2026-12-15
+
+Audit-fix patch 1: the alert comments feature (fork functionality).
+Addresses the rc3 audit findings on comments; upstream-inherited issues
+ship separately in rc5.
+
+### Fixed
+- Comment mutations survive a realtime (Pusher) outage: the notification
+  is logged and swallowed instead of turning the committed write into a
+  500 that made clients retry into duplicate comments
+- Comment changes emit the standard "poll-alerts" event (the previous
+  "alert-comment" event had no UI subscription), so open threads and
+  comment counters update live
+- Fingerprints containing "/" work on all comment routes
+  ({fingerprint:path}); "%2F" no longer 404s after ASGI decoding
+- PATCH after a concurrent DELETE returns 404 instead of 500
+  (StaleDataError); a repeated DELETE returns 404; comment edit/delete
+  now run in the request session with an explicit rowcount check
+- create_all-based environments and the alert_comment_table migration
+  agree on the tenant FK (named, ondelete=CASCADE); the DELETE route
+  declares status_code=204 in OpenAPI
+
+### Added
+- AlertAudit.comment_id links audit echoes (COMMENT, COMMENT_EDIT,
+  UNCOMMENT) to their comment (migration alert_audit_comment_id, with a
+  best-effort backfill of pre-migration COMMENT echoes; pre-migration
+  COMMENT_EDIT rows stay unattributed)
+- Deletion retention: the text of a deleted comment is not stored
+  anywhere - DELETE masks the text in the comment's audit echoes in the
+  same transaction, leaving only who/when metadata (docs
+  docs/alert-comments.md updated)
+- GET comments supports order=desc for tail-first pagination
+- Comments UI: the modal loads the newest page first and offers "Load
+  older comments" (long threads no longer hide comment 201+), refreshes
+  the open thread live on poll-alerts, blocks double submits, shows the
+  time of the last edit in the "(edited)" marker, and renders comment
+  text verbatim (the legacy-prefix stripping is gone: every
+  alertcomment row is user-authored)
+
 ## [0.55.0-bk-0.3-rc3] - 2026-12-14
 
 Second release candidate (supersedes rc1/rc2 intermediates): comments move
