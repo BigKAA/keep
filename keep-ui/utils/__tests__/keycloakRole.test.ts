@@ -1,4 +1,7 @@
-import { getKeepRoleFromKeycloak } from "../keycloakRole";
+import {
+  getKeepRoleFromKeycloak,
+  resolveKeepSignInRole,
+} from "../keycloakRole";
 
 function createAccessToken(payload: object): string {
   const base64url = (input: string) =>
@@ -80,5 +83,44 @@ describe("getKeepRoleFromKeycloak", () => {
       resource_access: { keep: { roles: ["noc"] } },
     });
     expect(getKeepRoleFromKeycloak({}, token, "keep")).toBe("noc");
+  });
+});
+
+describe("resolveKeepSignInRole", () => {
+  it("resolves the role from the access token client roles (backend source of truth)", () => {
+    // The rc3 audit scenario: the role is ONLY in the access token. The old
+    // sign-in callback stored profile.keep_role (undefined) in the session,
+    // so the user signed in without a role.
+    const token = createAccessToken({
+      resource_access: { keep: { roles: ["noc"] } },
+    });
+    expect(resolveKeepSignInRole({}, token, "keep")).toBe("noc");
+    expect(resolveKeepSignInRole(undefined, token, "keep")).toBe("noc");
+  });
+
+  it("falls back to profile.keep_role when the token has no client roles", () => {
+    const token = createAccessToken({});
+    expect(resolveKeepSignInRole({ keep_role: "admin" }, token, "keep")).toBe(
+      "admin"
+    );
+  });
+
+  it("prefers the access token role when both sources are present", () => {
+    // The backend single-tenant verifier only reads the token, so the token
+    // role must win for the UI session and API authorization to agree.
+    const token = createAccessToken({
+      resource_access: { keep: { roles: ["admin"] } },
+    });
+    expect(
+      resolveKeepSignInRole({ keep_role: "noc" }, token, "keep")
+    ).toBe("admin");
+  });
+
+  it("returns null when neither the token nor the profile carries a role", () => {
+    const token = createAccessToken({});
+    expect(resolveKeepSignInRole({ keep_role: "user" }, token, "keep")).toBe(
+      null
+    );
+    expect(resolveKeepSignInRole(undefined, undefined, "keep")).toBe(null);
   });
 });

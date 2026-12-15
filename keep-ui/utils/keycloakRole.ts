@@ -49,6 +49,35 @@ export function getKeepRoleFromKeycloak(
   return KNOWN_ROLES.find((role) => roles.includes(role)) ?? null;
 }
 
+/**
+ * Resolves the role to store in the UI session on a Keycloak sign-in.
+ *
+ * Reads the SAME source the backend single-tenant verifier reads - the
+ * client roles of the access token - so the UI session and API
+ * authorization can never disagree (previously the UI session took
+ * profile.keep_role first, which let a profile-only user sign in and then
+ * get 403 from every API call). profile.keep_role remains as a fallback
+ * for setups that map the role into the profile only.
+ */
+export function resolveKeepSignInRole(
+  profile: Record<string, unknown> | undefined | null,
+  accessToken: string | undefined | null,
+  clientId: string | undefined | null
+): KeepRole | null {
+  const fromToken = getKeepRoleFromKeycloak(null, accessToken, clientId);
+  if (fromToken) {
+    return fromToken;
+  }
+  const keepRole = profile?.keep_role;
+  if (
+    typeof keepRole === "string" &&
+    (KNOWN_ROLES as readonly string[]).includes(keepRole)
+  ) {
+    return keepRole as KeepRole;
+  }
+  return null;
+}
+
 /** Narrows an unknown JSON value to a record, or null when it's not an object. */
 function asRecord(value: unknown): Record<string, unknown> | null {
   return typeof value === "object" && value !== null
