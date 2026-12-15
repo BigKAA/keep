@@ -3,6 +3,27 @@
 All notable changes to this fork (BigKAA/keep) are documented in this file.
 Upstream changes are documented at https://github.com/keephq/keep/releases.
 
+## [0.55.0-bk-0.3-rc5] - 2026-12-15
+
+Audit-fix patch 2: upstream-inherited issues. Includes everything from
+rc4.
+
+### Security
+- next-auth 5.0.0-beta.27 -> 5.0.0-beta.32 and @auth/core 0.38.0 ->
+  0.41.3 (GHSA-8fpg-xm3f-6cx3: on a server configuration error Auth.js v5
+  surfaced a truthy error object as request.auth)
+- The auth middleware now requires request.auth?.user, so a configuration
+  error closes UI routes instead of opening them (regression test covers
+  the vulnerable pattern)
+
+### Fixed
+- The Keycloak sign-in stores the role resolved from the same source the
+  backend verifier reads (client roles of the access token; profile
+  keep_role only as fallback): a profile-only user no longer signs in
+  into endless API 403s, and a token-only user gets a session role
+- Workflow secrets: names that collide after whitespace normalization
+  ("TOKEN" and "TOKEN ") return 400 instead of silently overwriting
+
 ## [0.55.0-bk-0.3-rc3] - 2026-12-14
 
 Second release candidate (supersedes rc1/rc2 intermediates): comments move
