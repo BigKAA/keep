@@ -16,7 +16,7 @@
     "test:workflow-examples": "ts-node -P tsconfig.scripts.json scripts/validate-workflow-examples.ts"
   },
   "dependencies": {
-    "@auth/core": "^0.38.0",
+    "@auth/core": "^0.41.3",
     "@boiseitguru/cookie-cutter": "^0.2.3",
     "@copilotkit/react-core": "^1.8.11",
     "@copilotkit/react-textarea": "^1.8.11",
@@ -61,7 +61,7 @@
     "monaco-editor": "^0.52.2",
     "monaco-yaml": "^5.3.1",
     "next": "15.5.29",
-    "next-auth": "^5.0.0-beta.27",
+    "next-auth": "^5.0.0-beta.32",
     "openai": "^4.86.2",
     "posthog-js": "^1.229.5",
     "pusher-js": "^8.4.0",

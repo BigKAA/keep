@@ -2,14 +2,16 @@ import "@testing-library/jest-dom";
 import "@/shared/tests/next-auth-mock";
 import React from "react";
 
-// Mocks
-window.ResizeObserver = class ResizeObserver {
-  observe() {}
-  unobserve() {}
-  disconnect() {}
-};
+// Mocks (window-only: guard so node-environment suites can share this setup)
+if (typeof window !== "undefined") {
+  window.ResizeObserver = class ResizeObserver {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  };
 
-window.confirm = jest.fn();
+  window.confirm = jest.fn();
+}
 
 jest.mock("react-code-blocks", () => ({
   CopyBlock: ({ text }: { text: string }) => null,
