@@ -27,7 +27,11 @@ export const middleware = auth(async (request) => {
 
   const session = await auth();
   const role = session?.userRole;
-  const isAuthenticated = !!request.auth;
+  // Auth.js fail-open fix (GHSA-8fpg-xm3f-6cx3): on a server configuration
+  // error auth() used to surface a truthy error object instead of failing,
+  // so an existence check like !!request.auth let unauthenticated requests
+  // through. Verify the session actually carries a user.
+  const isAuthenticated = !!request.auth?.user;
   // Keep it on header so it can be used in server components
   const requestHeaders = new Headers(request.headers);
   requestHeaders.set("x-url", request.url);
