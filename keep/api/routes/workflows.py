@@ -1204,6 +1204,29 @@ def toggle_workflow_state(
     }
 
 
+def _normalize_secret_names(secret_data: Dict[str, str]) -> Dict[str, str]:
+    """Strip whitespace from secret names, rejecting unusable names.
+
+    A name with surrounding whitespace could not be addressed again: clients
+    strip it from the URL of the delete route, so the secret would be listed
+    but impossible to delete. Names that collide after normalization ("TOKEN"
+    and "TOKEN ") would silently overwrite each other within one request -
+    fail the request instead (rc3 audit finding).
+    """
+    normalized: Dict[str, str] = {}
+    for name, value in secret_data.items():
+        normalized_name = name.strip()
+        if not normalized_name:
+            raise HTTPException(400, "Secret name cannot be empty")
+        if normalized_name in normalized:
+            raise HTTPException(
+                400,
+                f"Duplicate secret name after normalization: {normalized_name}",
+            )
+        normalized[normalized_name] = value
+    return normalized
+
+
 @router.post(
     "/{workflow_id}/secrets",
     description="Write a new secret or update existing secret for a workflow",
@@ -1237,11 +1260,9 @@ def write_workflow_secret(
     except Exception:
         existing_secrets = {}
 
-    # A name with surrounding whitespace could not be addressed again: clients strip it from the
-    # URL of the delete route, so the secret would be listed but impossible to delete.
-    new_secrets = {name.strip(): value for name, value in secret_data.items()}
-    if "" in new_secrets:
-        raise HTTPException(400, "Secret name cannot be empty")
+    # Names are stripped and collision-checked before merging into the
+    # existing secrets (see _normalize_secret_names).
+    new_secrets = _normalize_secret_names(secret_data)
     existing_secrets.update(new_secrets)
 
     # Write back the updated secret object
