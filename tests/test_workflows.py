@@ -1,6 +1,7 @@
 from datetime import datetime
 from unittest.mock import patch
 
+import pytest
 from keep.api.core.db import create_workflow_execution, get_workflow_execution
 from keep.api.core.dependencies import SINGLE_TENANT_UUID
 from keep.api.models.alert import AlertDto, AlertStatus
@@ -742,3 +743,24 @@ def test_workflow_keep_notify_after_another_foreach(
     )
 
     assert mock_step_error.call_count == 0
+
+
+def test_workflow_secret_name_normalization_rejects_collisions():
+    """Whitespace-only names and names colliding after stripping must 400.
+
+    Regression for the rc3 audit finding: {"TOKEN": "a", "TOKEN ": "b"} used
+    to silently overwrite TOKEN with b."""
+    from fastapi import HTTPException
+
+    from keep.api.routes.workflows import _normalize_secret_names
+
+    assert _normalize_secret_names({"  TOKEN  ": "v1"}) == {"TOKEN": "v1"}
+
+    with pytest.raises(HTTPException) as exc:
+        _normalize_secret_names({"TOKEN": "a", "TOKEN ": "b"})
+    assert exc.value.status_code == 400
+    assert "TOKEN" in exc.value.detail
+
+    with pytest.raises(HTTPException) as exc:
+        _normalize_secret_names({"   ": "v"})
+    assert exc.value.status_code == 400
