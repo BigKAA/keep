@@ -9,7 +9,7 @@ import OneLogin from "next-auth/providers/onelogin";
 import {AuthenticationError, AuthErrorCodes, MissingRoleError} from "@/errors";
 import type {JWT} from "next-auth/jwt";
 import {getApiURL} from "@/utils/apiUrl";
-import {getKeepRoleFromKeycloak} from "@/utils/keycloakRole";
+import {resolveKeepSignInRole} from "@/utils/keycloakRole";
 import {
   AuthType,
   MULTI_TENANT,
@@ -432,26 +432,32 @@ export const config = {
         } else if (authType === AuthType.KEYCLOAK) {
           // TODO: remove this once we have a proper way to get the tenant id
           tenantId = (profile as any).keep_tenant_id || "keep";
-          role = (profile as any).keep_role;
           accessToken = account.access_token;
-          // In single-tenant mode the backend derives the role from the Keycloak
-          // client roles in the access token. A user without any known role
-          // would be signed in here but rejected by every backend API call,
-          // bouncing between the frontend and Keycloak forever. Fail sign-in
-          // instead so the user lands on the error page with a clear message.
+          // One source of truth for the session role: resolve from the same
+          // place the backend verifier reads (the Keycloak client roles of
+          // the access token), profile.keep_role only as fallback. Reading
+          // the profile first let a profile-only user sign in and then get
+          // 403 from every backend API call (rc3 audit finding), and left
+          // token-only users without a session role.
+          const resolvedRole = resolveKeepSignInRole(
+            profile as Record<string, unknown> | undefined,
+            accessToken,
+            process.env["KEYCLOAK_ID"]
+          );
+          // A user without any known role would be signed in here but
+          // rejected by every backend API call, bouncing between the
+          // frontend and Keycloak forever. Fail sign-in instead so the user
+          // lands on the error page with a clear message.
           // (Multi-org mode derives roles from groups, checked separately.)
           if (
             process.env["KEYCLOAK_ROLES_FROM_GROUPS"] !== "true" &&
-            !getKeepRoleFromKeycloak(
-              profile as Record<string, unknown> | undefined,
-              accessToken,
-              process.env["KEYCLOAK_ID"]
-            )
+            !resolvedRole
           ) {
             throw new MissingRoleError(
               "Keycloak user has no Keep role assigned (expected one of: admin, noc, workflowrunner, webhook)"
             );
           }
+          role = resolvedRole ?? (profile as any).keep_role;
         } else if (authType === AuthType.OKTA) {
           // Extract tenant and role from Okta token
           tenantId = (profile as any).keep_tenant_id || "keep";
