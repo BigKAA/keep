@@ -3,6 +3,26 @@
 All notable changes to this fork (BigKAA/keep) are documented in this file.
 Upstream changes are documented at https://github.com/keephq/keep/releases.
 
+## [0.55.0-bk-0.3-rc6] - 2026-12-16
+
+Alert comments: second entry point - the Comments window opens from the
+alert detail sidebar actions panel (FR-11, SB-01..SB-06). Includes
+everything from rc5.
+
+### Added
+- The alert detail sidebar actions panel has a Comments action next to
+  Run Workflow, History, Enrich, Self-Assign, View Alert and Dismiss;
+  it opens the same comments modal for the current fingerprint
+- The sidebar Comments button reuses the table indication: gray with no
+  comments, green when comments exist, "Comments (N)" tooltip and a
+  "Comments for {alert.name}" aria-label
+- Opening the modal from the sidebar keeps the sidebar open (the
+  operator stays in the alert context); closing the sidebar closes the
+  modal, and the draft is not carried over to another alert
+- The sidebar reads the alert from the live feed instead of the
+  row-click snapshot, so the counter and color stay in sync across both
+  entry points without a page reload
+
 ## [0.55.0-bk-0.3-rc5] - 2026-12-15
 
 Audit-fix patch 2: upstream-inherited issues. Includes everything from
