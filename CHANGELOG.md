@@ -3,6 +3,44 @@
 All notable changes to this fork (BigKAA/keep) are documented in this file.
 Upstream changes are documented at https://github.com/keephq/keep/releases.
 
+## [0.55.0-bk-0.3] - 2026-12-16
+
+Fork feature release: comments on alerts (full stack), accepted by the
+customer on the lab stand. Supersedes rc1..rc6 (content identical to
+rc6; keep-api identical to rc5).
+
+### Added
+- Comments on alerts: a persistent discussion thread per alert
+  fingerprint, stored in the dedicated `alertcomment` table (one row =
+  one comment; tenant-scoped; survives alert re-arrivals)
+- REST API: GET/POST/PATCH/DELETE /alerts/{fingerprint}/comments with
+  pagination (order=desc for tail-first loading), rights enforced as
+  author-or-admin (403 otherwise), pusher events on every change
+- Audit trail: every create/edit/delete writes an append-only echo to
+  alertaudit (COMMENT / COMMENT_EDIT / UNCOMMENT) linked to the comment
+  via alertaudit.comment_id; the text of a deleted comment is masked,
+  leaving only who/when metadata
+- Alerts table UI: comments quick-action icon (gray with no comments,
+  green when comments exist, "Comments (N)" tooltip) and a thread modal
+  with inline edit, two-step delete confirmation, the "(edited)" marker
+  with the last edit time, and newest-page-first pagination with "Load
+  older comments"
+- Alert sidebar UI: the same comments window opens from the sidebar
+  actions panel next to Run Workflow, History, Enrich, Self-Assign,
+  View Alert, Dismiss; the sidebar stays open under the modal and the
+  counter/color stay in sync across both entry points without a page
+  reload
+- Timeline: comment echoes are rendered as audit events (COMMENT,
+  COMMENT_EDIT, UNCOMMENT with author and text)
+
+### Fixed
+- Comment mutations survive a realtime (Pusher) outage; comment changes
+  emit the standard "poll-alerts" event so open threads and counters
+  update live
+- Fingerprints containing "/" work on all comment routes; PATCH after a
+  concurrent DELETE returns 404 instead of 500; long threads paginate
+  instead of hiding older comments; double submits are guarded
+
 ## [0.55.0-bk-0.3-rc6] - 2026-12-16
 
 Alert comments: second entry point - the Comments window opens from the
