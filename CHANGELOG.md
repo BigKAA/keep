@@ -3,6 +3,17 @@
 All notable changes to this fork (BigKAA/keep) are documented in this file.
 Upstream changes are documented at https://github.com/keephq/keep/releases.
 
+## [0.55.0-bk-0.4-rc2] - 2026-12-18
+
+Fix found during the rc1 stand acceptance; includes everything from rc1.
+
+### Fixed
+- Alert timeline filter: the menu opened behind the sidebar panel and
+  could not be clicked (the shared dropdown portals below the root that
+  holds the sidebar dialog). It is now built on the Headless UI Menu in
+  the same portal root as the sidebar, and the trigger has the accessible
+  name "Filter events"
+
 ## [0.55.0-bk-0.4-rc1] - 2026-12-18
 
 Release candidate of two customer fixes for the Alerts page: the alert
