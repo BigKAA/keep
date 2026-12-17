@@ -15,6 +15,9 @@ import "@/shared/ui/DropdownMenu/DropdownMenu.css";
 // portals to a plain div under body, so inside the sidebar its menu is
 // painted behind the dialog panel and cannot be clicked. MenuItems renders
 // into the same #headlessui-portal-root, above the sidebar panel.
+// The root must render an element: with Sentry's prop instrumentation a
+// prop-less Menu renders a Fragment and crashes the page (Headless UI
+// cannot forward the data-* props onto a Fragment).
 type AlertTimelineFilterProps = {
   groups: EnabledGroups;
   onChange: (groups: EnabledGroups) => void;
@@ -34,7 +37,7 @@ export const AlertTimelineFilter: React.FC<AlertTimelineFilterProps> = ({
     clsx("DropdownMenuItem", focused && "bg-slate-100");
 
   return (
-    <Menu>
+    <Menu as="div" className="flex items-center">
       <MenuButton
         title="Filter events"
         aria-label="Filter events"
