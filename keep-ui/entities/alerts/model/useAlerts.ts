@@ -98,11 +98,16 @@ export const useAlerts = () => {
     fingerprint: string,
     options: SWRConfiguration = {
       revalidateOnFocus: false,
-    }
+    },
+    query?: string
   ) => {
     return useSWR<AuditEvent[]>(
       () =>
-        api.isReady() && fingerprint ? `/alerts/${fingerprint}/audit` : null,
+        api.isReady() && fingerprint
+          ? query
+            ? `/alerts/${fingerprint}/audit?${query}`
+            : `/alerts/${fingerprint}/audit`
+          : null,
       (url) => api.get(url),
       options
     );

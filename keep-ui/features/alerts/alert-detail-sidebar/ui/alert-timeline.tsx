@@ -5,6 +5,13 @@ import { ArrowPathIcon } from "@heroicons/react/24/outline";
 import { AlertDto, AuditEvent } from "@/entities/alerts/model";
 import { getInitials } from "@/components/navbar/UserAvatar";
 import { DynamicImageProviderIcon } from "@/components/ui";
+import {
+  assignGroup,
+  areAllGroupsEnabled,
+  EnabledGroups,
+  GROUPS,
+} from "../lib/timeline-groups";
+import { AlertTimelineFilter } from "./alert-timeline-filter";
 
 const formatTimestamp = (timestamp: Date | string) => {
   const date = timestamp.toString().endsWith("Z")
@@ -18,6 +25,9 @@ type AlertTimelineProps = {
   auditData: AuditEvent[];
   isLoading: boolean;
   onRefresh: () => void;
+  groups: EnabledGroups;
+  onGroupsChange: (groups: EnabledGroups) => void;
+  onReset: () => void;
 };
 
 export const AlertTimeline: React.FC<AlertTimelineProps> = ({
@@ -25,7 +35,18 @@ export const AlertTimeline: React.FC<AlertTimelineProps> = ({
   auditData,
   isLoading,
   onRefresh,
+  groups,
+  onGroupsChange,
+  onReset,
 }) => {
+  // The server already filtered by actions; this is the final split for
+  // events that share an action value (transitions vs status, enrichment
+  // vs dedup).
+  const filteredAuditData = auditData.filter(
+    (event) => groups[assignGroup(event)]
+  );
+  const allGroupsEnabled = areAllGroupsEnabled(groups);
+
   // Default audit event if no audit data is available
   const defaultAuditEvent = alert
     ? [
@@ -38,7 +59,12 @@ export const AlertTimeline: React.FC<AlertTimelineProps> = ({
       ]
     : [];
 
-  const auditContent = auditData?.length ? auditData : defaultAuditEvent;
+  const auditContent = filteredAuditData.length
+    ? filteredAuditData
+    : allGroupsEnabled
+      ? defaultAuditEvent
+      : [];
+
   const content = auditContent.map((entry, index) => (
     <div
       key={index}
@@ -72,24 +98,50 @@ export const AlertTimeline: React.FC<AlertTimelineProps> = ({
     </div>
   ));
 
+  const showEmptyFilterState =
+    !isLoading && !auditContent.length && !allGroupsEnabled;
+
   return (
     <div className="flex flex-col gap-4">
       <div className="flex justify-between items-center">
         <Title>Timeline</Title>
-        <Button
-          icon={ArrowPathIcon}
-          color="orange"
-          size="xs"
-          disabled={isLoading}
-          loading={isLoading}
-          onClick={onRefresh}
-          title="Refresh"
-        />
+        <div className="flex items-center gap-1">
+          <AlertTimelineFilter
+            groups={groups}
+            onChange={onGroupsChange}
+            onReset={onReset}
+          />
+          <Button
+            icon={ArrowPathIcon}
+            color="orange"
+            size="xs"
+            disabled={isLoading}
+            loading={isLoading}
+            onClick={onRefresh}
+            title="Refresh"
+          />
+        </div>
       </div>
       <Card className="max-h-[500px] overflow-y-auto p-0">
         {isLoading ? (
           <div className="flex justify-center items-center h-full">
             <p>Loading...</p>
+          </div>
+        ) : showEmptyFilterState ? (
+          <div className="flex flex-col items-center justify-center gap-2 p-6">
+            <Subtitle>No events in the selected groups</Subtitle>
+            <Button
+              size="xs"
+              variant="light"
+              color="orange"
+              onClick={() =>
+                onGroupsChange(
+                  Object.fromEntries(GROUPS.map((group) => [group.id, true]))
+                )
+              }
+            >
+              Show all groups
+            </Button>
           </div>
         ) : (
           <div className="flex-grow">
@@ -119,8 +171,8 @@ export const AlertTimeline: React.FC<AlertTimelineProps> = ({
                 card: "hidden",
                 cardMedia: "hidden",
                 cardSubTitle: "hidden",
-                cardText: "hidden",
                 cardTitle: "hidden",
+                cardText: "hidden",
                 title: "mb-3",
                 contentDetails: "w-full !m-0",
               }}

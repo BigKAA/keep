@@ -1,10 +1,17 @@
-import { Fragment } from "react";
+import { Fragment, useMemo } from "react";
 import { Dialog, Transition } from "@headlessui/react";
 import { AlertDto } from "@/entities/alerts/model";
 import { Button, Title, Divider } from "@tremor/react";
 import { IoMdClose } from "react-icons/io";
 import { AlertTimeline } from "./alert-timeline";
+import { AlertTimelineFilter } from "./alert-timeline-filter";
 import { useAlerts } from "@/entities/alerts/model/useAlerts";
+import {
+  DEFAULT_ENABLED_GROUPS,
+  EnabledGroups,
+  requestedActions,
+} from "../lib/timeline-groups";
+import { useLocalStorage } from "@/utils/hooks/useLocalStorage";
 import { TopologyMap } from "@/app/(keep)/topology/ui/map";
 import { TopologySearchProvider } from "@/app/(keep)/topology/TopologySearchContext";
 import {
@@ -51,11 +58,29 @@ export const AlertSidebar = ({
   setCommentsModalAlert,
 }: AlertSidebarProps) => {
   const { useAlertAudit } = useAlerts();
+  // The timeline card is remounted through key={auditData.length}, so the
+  // filter state lives here and survives the remounts.
+  const [timelineGroups, setTimelineGroups] = useLocalStorage<EnabledGroups>(
+    "timeline-groups",
+    DEFAULT_ENABLED_GROUPS
+  );
+  const auditQuery = useMemo(
+    () =>
+      new URLSearchParams({
+        actions: requestedActions(timelineGroups).join(","),
+        limit: "500",
+      }).toString(),
+    [timelineGroups]
+  );
   const {
     data: auditData,
     isLoading,
     mutate,
-  } = useAlertAudit(alert?.fingerprint ?? "");
+  } = useAlertAudit(
+    alert?.fingerprint ?? "",
+    { revalidateOnFocus: false },
+    auditQuery
+  );
 
   const { data: providers } = useProviders();
   const providerName =
@@ -234,6 +259,9 @@ export const AlertSidebar = ({
                     auditData={auditData || []}
                     isLoading={isLoading}
                     onRefresh={handleRefresh}
+                    groups={timelineGroups}
+                    onGroupsChange={setTimelineGroups}
+                    onReset={() => setTimelineGroups(DEFAULT_ENABLED_GROUPS)}
                   />
                 )}
                 {config?.ALERT_SIDEBAR_FIELDS?.includes("relatedServices") && (
