@@ -1,12 +1,20 @@
 import React from "react";
+import { Menu, MenuButton, MenuItem, MenuItems } from "@headlessui/react";
+import clsx from "clsx";
 import {
   AdjustmentsHorizontalIcon,
   ArrowUturnLeftIcon,
   CheckIcon,
 } from "@heroicons/react/24/outline";
-import { DropdownMenu } from "@/shared/ui/DropdownMenu";
 import { EnabledGroups, GROUPS } from "../lib/timeline-groups";
+import "@/shared/ui/DropdownMenu/DropdownMenu.css";
 
+// Why Headless UI Menu and not the shared DropdownMenu: the alert detail
+// sidebar is a Headless UI Dialog whose panel is portaled into
+// #headlessui-portal-root (z-index 55, see app/globals.css). DropdownMenu
+// portals to a plain div under body, so inside the sidebar its menu is
+// painted behind the dialog panel and cannot be clicked. MenuItems renders
+// into the same #headlessui-portal-root, above the sidebar panel.
 type AlertTimelineFilterProps = {
   groups: EnabledGroups;
   onChange: (groups: EnabledGroups) => void;
@@ -22,32 +30,52 @@ export const AlertTimelineFilter: React.FC<AlertTimelineFilterProps> = ({
     onChange({ ...groups, [groupId]: !groups[groupId] });
   };
 
+  const itemClassName = (focused: boolean) =>
+    clsx("DropdownMenuItem", focused && "bg-slate-100");
+
   return (
-    // DropdownMenu.Menu does not forward extra button props (title,
-    // aria-label) to the trigger: a top-level menu merges its props
-    // through the empty default parent.getItemProps, so only
-    // icon/label/className survive. Until the shared component forwards
-    // button props, the tooltip lives on the wrapper.
-    <span title="Filter events">
-      <DropdownMenu.Menu
-        icon={AdjustmentsHorizontalIcon}
-        label=""
-        iconClassName="text-gray-500 group-hover:text-orange-500"
+    <Menu>
+      <MenuButton
+        title="Filter events"
+        aria-label="Filter events"
+        className="DropdownMenuButton group text-gray-500 group-hover:text-orange-500"
       >
+        <AdjustmentsHorizontalIcon className="w-4 h-4 text-gray-500 group-hover:text-orange-500" />
+      </MenuButton>
+      <MenuItems anchor="bottom end" className="DropdownMenu">
         {GROUPS.map((group) => (
-          <DropdownMenu.Item
-            key={group.id}
-            label={group.label}
-            icon={groups[group.id] ? CheckIcon : undefined}
-            onClick={() => handleToggle(group.id)}
-          />
+          <MenuItem key={group.id}>
+            {({ focus }) => (
+              <button
+                type="button"
+                className={itemClassName(focus)}
+                onClick={() => handleToggle(group.id)}
+              >
+                {groups[group.id] && (
+                  <CheckIcon
+                    className="w-4 h-4"
+                    data-testid="icon-check"
+                    aria-hidden="true"
+                  />
+                )}
+                {group.label}
+              </button>
+            )}
+          </MenuItem>
         ))}
-        <DropdownMenu.Item
-          label="Reset to default"
-          icon={ArrowUturnLeftIcon}
-          onClick={onReset}
-        />
-      </DropdownMenu.Menu>
-    </span>
+        <MenuItem>
+          {({ focus }) => (
+            <button
+              type="button"
+              className={itemClassName(focus)}
+              onClick={onReset}
+            >
+              <ArrowUturnLeftIcon className="w-4 h-4" aria-hidden="true" />
+              Reset to default
+            </button>
+          )}
+        </MenuItem>
+      </MenuItems>
+    </Menu>
   );
 };

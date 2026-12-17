@@ -16,12 +16,12 @@ jest.mock("@heroicons/react/24/outline", () => ({
 }));
 
 const openMenu = () => {
-  // The shared DropdownMenu trigger listens to mousedown.
-  fireEvent.mouseDown(screen.getByTestId("dropdown-menu-button"));
+  // The Headless UI MenuButton toggle listens to click.
+  fireEvent.click(screen.getByRole("button", { name: "Filter events" }));
 };
 
 describe("AlertTimelineFilter", () => {
-  it("renders six groups with the enabled ones checked", () => {
+  it("exposes the trigger under the accessible name 'Filter events'", () => {
     render(
       <AlertTimelineFilter
         groups={DEFAULT_ENABLED_GROUPS}
@@ -30,9 +30,19 @@ describe("AlertTimelineFilter", () => {
       />
     );
 
-    // The tooltip lives on the wrapper: DropdownMenu.Menu drops extra
-    // button props (title, aria-label) for a top-level menu.
-    expect(screen.getByTitle("Filter events")).toBeInTheDocument();
+    const trigger = screen.getByRole("button", { name: "Filter events" });
+    expect(trigger).toBeInTheDocument();
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+  });
+
+  it("renders six groups with the enabled ones checked", () => {
+    render(
+      <AlertTimelineFilter
+        groups={DEFAULT_ENABLED_GROUPS}
+        onChange={jest.fn()}
+        onReset={jest.fn()}
+      />
+    );
 
     openMenu();
 
@@ -53,6 +63,27 @@ describe("AlertTimelineFilter", () => {
     ).not.toContainElement(checkIcons[0]);
   });
 
+  it("renders the menu inside the Headless UI portal root above the sidebar", () => {
+    render(
+      <AlertTimelineFilter
+        groups={DEFAULT_ENABLED_GROUPS}
+        onChange={jest.fn()}
+        onReset={jest.fn()}
+      />
+    );
+
+    openMenu();
+
+    // The shared DropdownMenu portals under body and loses the z-index race
+    // against the sidebar Headless UI Dialog. Headless UI renders this menu
+    // into #headlessui-portal-root, whose z-index 55 in app/globals.css is
+    // what stacks it above the sidebar panel; this assertion guards against
+    // reintroducing a menu that lands outside that root.
+    expect(
+      screen.getByRole("menu").closest("#headlessui-portal-root")
+    ).not.toBeNull();
+  });
+
   it("toggles a disabled group through onChange and closes the menu", () => {
     const onChange = jest.fn();
     render(
@@ -71,7 +102,8 @@ describe("AlertTimelineFilter", () => {
       ...DEFAULT_ENABLED_GROUPS,
       comments: true,
     });
-    // The tree click emitted by the item closes the menu.
+    // Clicking an item closes the Headless UI menu.
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
     expect(screen.queryByText("Comments")).not.toBeInTheDocument();
   });
 

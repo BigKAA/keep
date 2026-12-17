@@ -240,8 +240,8 @@ describe("AlertSidebar timeline filter", () => {
     const actionsBefore = lastQueryActions();
     expect(actionsBefore).not.toContain("a comment was added to the alert");
 
-    // The shared DropdownMenu trigger listens to mousedown.
-    fireEvent.mouseDown(screen.getByTestId("dropdown-menu-button"));
+    // The filter is a Headless UI MenuButton toggling on click.
+    fireEvent.click(screen.getByRole("button", { name: "Filter events" }));
     fireEvent.click(screen.getByText("Comments"));
 
     const actions = lastQueryActions();
