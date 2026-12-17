@@ -3,6 +3,16 @@
 All notable changes to this fork (BigKAA/keep) are documented in this file.
 Upstream changes are documented at https://github.com/keephq/keep/releases.
 
+## [0.55.0-bk-0.4-rc3] - 2026-12-18
+
+Second fix from the stand acceptance; includes everything from rc2.
+
+### Fixed
+- Alerts page: opening the alert sidebar crashed the page with
+  "Passing props on Fragment" - with Sentry's prop instrumentation a
+  prop-less Headless UI Menu renders a Fragment. The timeline filter
+  menu root now renders as an element
+
 ## [0.55.0-bk-0.4-rc2] - 2026-12-18
 
 Fix found during the rc1 stand acceptance; includes everything from rc1.
