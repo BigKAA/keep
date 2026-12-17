@@ -3748,7 +3748,10 @@ def is_alert_assigned_to_incident(
 
 
 def get_alert_audit(
-    tenant_id: str, fingerprint: str | list[str], limit: int = 50
+    tenant_id: str,
+    fingerprint: str | list[str],
+    limit: int = 50,
+    actions: list[str] | None = None,
 ) -> List[AlertAudit]:
     """
     Get the alert audit for the given fingerprint(s).
@@ -3757,6 +3760,8 @@ def get_alert_audit(
         tenant_id (str): the tenant_id to filter the alert audit by
         fingerprint (str | list[str]): the fingerprint(s) to filter the alert audit by
         limit (int, optional): the maximum number of alert audits to return. Defaults to 50.
+        actions (list[str], optional): filter by these AlertAudit.action values
+            (applied to the single-fingerprint query only). Defaults to None (no filter).
 
     Returns:
         List[AlertAudit]: the alert audit for the given fingerprint(s)
@@ -3777,8 +3782,10 @@ def get_alert_audit(
                 .where(AlertAudit.tenant_id == tenant_id)
                 .where(AlertAudit.fingerprint == fingerprint)
                 .order_by(desc(AlertAudit.timestamp))
-                .limit(limit)
             )
+            if actions:
+                query = query.where(AlertAudit.action.in_(actions))
+            query = query.limit(limit)
 
         # Execute the query and fetch all results
         result = session.execute(query).scalars().all()

@@ -1396,6 +1396,20 @@ def get_multiple_fingerprint_alert_audit(
 )
 def get_alert_audit(
     fingerprint: str,
+    actions: Optional[str] = Query(
+        None,
+        description=(
+            "Comma-separated action types to filter by, e.g. "
+            '"alert was triggered,alert manually resolved". '
+            "Unknown values are ignored."
+        ),
+    ),
+    limit: int = Query(
+        50,
+        ge=1,
+        le=500,
+        description="Maximum number of audit events to return",
+    ),
     authenticated_entity: AuthenticatedEntity = Depends(
         IdentityManagerFactory.get_auth_verifier(["read:alert"])
     ),
@@ -1408,12 +1422,30 @@ def get_alert_audit(
             "tenant_id": tenant_id,
         },
     )
-    alert_audit = get_alert_audit_db(tenant_id, fingerprint)
-    if not alert_audit:
-        raise HTTPException(status_code=404, detail="Alert not found")
+    action_list = None
+    if actions:
+        action_list = [
+            action.strip() for action in actions.split(",") if action.strip()
+        ]
 
-    grouped_events = AlertAuditDto.from_orm_list(alert_audit)
-    return grouped_events
+    alert_audit = get_alert_audit_db(
+        tenant_id, fingerprint, limit=limit, actions=action_list
+    )
+
+    if not alert_audit:
+        # Legacy behavior: an alert with no audit rows at all is a 404.
+        # With an actions filter the UI asks for transitions only, so an
+        # empty result is a valid answer (200 []).
+        if not action_list:
+            raise HTTPException(status_code=404, detail="Alert not found")
+        return []
+
+    # The " xN" collapse of adjacent identical rows applies only to the
+    # unfiltered (legacy) response; a filtered response returns every row
+    # individually.
+    return AlertAuditDto.from_orm_list(
+        alert_audit, collapse_duplicates=not action_list
+    )
 
 
 def _trigger_comment_realtime_update(
