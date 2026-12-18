@@ -323,6 +323,14 @@ class AlertAudit(SQLModel, table=True):
     # the alert comment this audit event refers to; None for non-comment
     # events and for rows written before the column existed
     comment_id: Optional[UUID] = Field(default=None, index=True)
+    # the alert status after the event, for status-bearing actions (triggered,
+    # resolve and status-change events); None for other events and for rows
+    # written before the column existed
+    status: Optional[str] = Field(default=None)
+    # True only for "alert enriched" rows written by deduplication, False for
+    # the other "alert enriched" rows written by _enrich_entity, None for all
+    # other rows
+    is_dedup: Optional[bool] = Field(default=None)
 
     mentions: list["CommentMention"] = Relationship(
         back_populates="alert_audit",
