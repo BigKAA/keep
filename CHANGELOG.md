@@ -3,6 +3,57 @@
 All notable changes to this fork (BigKAA/keep) are documented in this file.
 Upstream changes are documented at https://github.com/keephq/keep/releases.
 
+## [0.55.0-bk-0.5] - 2026-12-18
+
+Fork release: fixes for the five findings of the v0.55.0-bk-0.4 release
+audit, accepted on the lab stand. Supersedes rc1..rc3 (content identical
+to rc3). Supersedes v0.55.0-bk-0.4, which must not be deployed.
+
+### Added
+- REST API: GET /alerts/{fingerprint}/audit accepts the optional query
+  parameter `groups` (comma-separated timeline group ids: `transitions`,
+  `status`, `comments`, `enrichment`, `dedup`, `service`). The filter is
+  applied in SQL before the limit, so events of the requested groups are
+  never pushed out of the window by events of other groups. The response is
+  a plain list without the " xN" collapse; an empty result is 200 []
+- REST API: `GET /alerts/{fingerprint}/audit`,
+  `GET /alerts/{fingerprint}/history` and
+  `POST /alerts/{fingerprint}/assign/{last_received}` accept fingerprints
+  that contain "/" or URL special characters
+
+### Changed
+- Database: the `alertaudit` table has two new nullable columns, `status`
+  (the alert status after a status event) and `is_dedup` (marks "alert
+  enriched" rows written by deduplication). The migration
+  `alert_audit_status_is_dedup` backfills existing rows in batches; the
+  first start on a large `alertaudit` table takes longer. Deploy the
+  upgrade with a single keep-api replica or the Recreate strategy, so
+  that the old version does not write rows without a status after the
+  backfill
+- Alert timeline (alert detail sidebar): the event groups are classified on
+  the server. The UI sends the enabled group ids and renders what the
+  server returns; when exactly 500 events are returned, a note says that
+  older matching events are not shown
+
+### Fixed
+- Alert timeline filter: firing and resolved transitions are no longer
+  lost when newer status changes (for example acknowledgements) fill the
+  window (audit finding 3.1)
+- Alert timeline filter: a status change made for several alerts at once
+  (bulk "Change status", `POST /alerts/batch_enrich`, and incident status
+  changes) is classified by its new status, so a change to "firing" is
+  shown under the default filter
+- Alert timeline filter: the menu stays open when groups are toggled with
+  the mouse or with Enter and Space
+- Alerts with "/" in the fingerprint: the UI sends the slashes as plain
+  path segments instead of "%2F" for the timeline, history, assign and
+  comments requests, so the requests pass gateways with default path
+  normalization (for example Envoy Gateway)
+- Alert timeline filter menu: the items have the role "menuitemcheckbox"
+  with "aria-checked" (audit finding 3.4)
+- Images: keep-api and keep-ui are built from the release tag, so the UI
+  footer reports "v0.55.0-bk-0.5" (audit finding 3.5)
+
 ## [0.55.0-bk-0.5-rc3] - 2026-12-18
 
 Fix found during the rc2 acceptance; includes everything from rc1 and rc2.
