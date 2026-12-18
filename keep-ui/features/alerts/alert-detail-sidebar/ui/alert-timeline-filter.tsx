@@ -50,6 +50,31 @@ export const AlertTimelineFilter: React.FC<AlertTimelineFilterProps> = ({
   const itemClassName = (focused: boolean) =>
     clsx("DropdownMenuItem", focused && "bg-slate-100");
 
+  const handleMenuKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    if (event.key !== "Enter" && event.key !== " ") {
+      return;
+    }
+    // Headless UI keeps focus on the role="menu" container (tabIndex 0) and
+    // tracks the active item through aria-activedescendant, so Enter and
+    // Space are dispatched on the container, never on the item button. Its
+    // own keydown handler would close the menu, click the active item and
+    // refocus the button; useRender chains theirProps handlers before
+    // library handlers and skips the rest of the chain once defaultPrevented
+    // is set, so preventing the default here toggles the group in place and
+    // keeps the menu open.
+    const activeId = event.currentTarget.getAttribute("aria-activedescendant");
+    const activeGroupId = activeId
+      ? document.getElementById(activeId)?.getAttribute("data-group-id")
+      : null;
+    if (!activeGroupId) {
+      // No active group item (no item focused, or the reset item is
+      // active): keep the default Headless UI behavior.
+      return;
+    }
+    event.preventDefault();
+    handleToggle(activeGroupId);
+  };
+
   return (
     <Menu as="div" className="flex items-center">
       <MenuButton
@@ -59,7 +84,11 @@ export const AlertTimelineFilter: React.FC<AlertTimelineFilterProps> = ({
       >
         <AdjustmentsHorizontalIcon className="w-4 h-4 text-gray-500 group-hover:text-orange-500" />
       </MenuButton>
-      <MenuItems anchor="bottom end" className="DropdownMenu">
+      <MenuItems
+        anchor="bottom end"
+        className="DropdownMenu"
+        onKeyDown={handleMenuKeyDown}
+      >
         {GROUPS.map((group) => (
           <MenuItem key={group.id}>
             {({ focus }) => (
@@ -71,6 +100,9 @@ export const AlertTimelineFilter: React.FC<AlertTimelineFilterProps> = ({
                 type="button"
                 className={itemClassName(focus)}
                 aria-checked={Boolean(groups[group.id])}
+                // Lets the MenuItems keydown handler resolve the active
+                // item (named by aria-activedescendant) back to a group.
+                data-group-id={group.id}
                 ref={setCheckboxItemRole}
                 onClick={(event) => {
                   // Headless UI closes the menu from its own click handler
@@ -79,18 +111,6 @@ export const AlertTimelineFilter: React.FC<AlertTimelineFilterProps> = ({
                   // keeps the menu open while groups are toggled.
                   event.preventDefault();
                   handleToggle(group.id);
-                }}
-                onKeyDown={(event) => {
-                  // The MenuItems keydown handler closes the menu on Enter
-                  // and Space and then clicks the focused item. Swallow both
-                  // keys here so the menu stays open and the toggle runs
-                  // exactly once; Escape, the arrow keys and Tab keep their
-                  // default menu handling.
-                  if (event.key === "Enter" || event.key === " ") {
-                    event.preventDefault();
-                    event.stopPropagation();
-                    handleToggle(group.id);
-                  }
                 }}
               >
                 {groups[group.id] && (

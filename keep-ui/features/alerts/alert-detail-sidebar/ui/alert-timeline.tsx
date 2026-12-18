@@ -154,7 +154,13 @@ export const AlertTimeline: React.FC<AlertTimelineProps> = ({
             </Button>
           </div>
         ) : (
-          <div className="flex-grow">
+          // Chrono keeps internal state that goes stale when the event list
+          // changes (e.g. a group toggle swaps the response), so the
+          // timeline body re-inits through a key here. The key must stay on
+          // this inner element and not on the whole component: remounting
+          // the component would also remount the header with the filter
+          // menu, closing it in the middle of the interaction.
+          <div className="flex-grow" key={auditData.length}>
             <Chrono
               items={
                 auditContent.map((entry) => ({

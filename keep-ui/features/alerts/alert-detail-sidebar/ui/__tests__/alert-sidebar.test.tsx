@@ -223,6 +223,38 @@ describe("AlertSidebar timeline filter", () => {
     expect(lastQuery().get("limit")).toBe("500");
   });
 
+  it("keeps the filter menu open when the toggled group changes the audit data", () => {
+    setAuditData([auditEvent("1", "alert was triggered")]);
+    const view = renderSidebar();
+
+    fireEvent.click(screen.getByRole("button", { name: "Filter events" }));
+    fireEvent.click(screen.getByText("Other status changes"));
+
+    // The toggle re-queries the audit with the new groups; the response has
+    // a different number of events.
+    expect(lastQuery().get("groups")).toBe("transitions,status");
+    setAuditData([
+      auditEvent("1", "alert was triggered"),
+      auditEvent("2", "status changed"),
+    ]);
+    view.rerender(
+      <AlertSidebar
+        isOpen={true}
+        toggle={() => {}}
+        alert={alertFixture}
+        setIsIncidentSelectorOpen={() => {}}
+      />
+    );
+
+    // The timeline card must not remount on the new data length: the filter
+    // menu lives inside it and would be re-created closed.
+    expect(
+      screen.getByRole("button", { name: "Filter events" })
+    ).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByRole("menu")).toBeInTheDocument();
+    expect(screen.getByText("Other status changes")).toBeInTheDocument();
+  });
+
   it("renders every received event without client-side group filtering", () => {
     // The backend applies the group filter in SQL before the limit, so the
     // timeline renders whatever comes back, even rows outside the requested

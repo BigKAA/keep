@@ -59,8 +59,10 @@ export const AlertSidebar = ({
   setCommentsModalAlert,
 }: AlertSidebarProps) => {
   const { useAlertAudit } = useAlerts();
-  // The timeline card is remounted through key={auditData.length}, so the
-  // filter state lives here and survives the remounts.
+  // The filter state lives here so it survives timeline re-renders. The
+  // timeline body itself re-inits through an inner key (see AlertTimeline)
+  // when the number of audit events changes, so the header with the filter
+  // menu is never remounted while the menu is open.
   const [timelineGroups, setTimelineGroups] = useLocalStorage<EnabledGroups>(
     "timeline-groups",
     DEFAULT_ENABLED_GROUPS
@@ -261,7 +263,6 @@ export const AlertSidebar = ({
                   )}
                 {config?.ALERT_SIDEBAR_FIELDS?.includes("timeline") && (
                   <AlertTimeline
-                    key={auditData ? auditData.length : 1}
                     alert={alert}
                     auditData={auditData || []}
                     isLoading={isLoading}

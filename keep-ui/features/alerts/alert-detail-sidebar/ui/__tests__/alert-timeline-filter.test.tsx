@@ -20,6 +20,16 @@ const openMenu = () => {
   fireEvent.click(screen.getByRole("button", { name: "Filter events" }));
 };
 
+const openMenuWithKeyboard = () => {
+  // ArrowDown on the trigger opens the menu and activates the first item.
+  // Headless UI keeps focus on the role="menu" container (tabIndex 0) and
+  // tracks the active item through aria-activedescendant, so subsequent
+  // keydown events are dispatched on the container, not on the item button.
+  fireEvent.keyDown(screen.getByRole("button", { name: "Filter events" }), {
+    key: "ArrowDown",
+  });
+};
+
 type RenderProps = {
   groups: EnabledGroups;
   onChange: (groups: EnabledGroups) => void;
@@ -178,7 +188,17 @@ describe("AlertTimelineFilter", () => {
     expect(screen.getByRole("menu")).toBeInTheDocument();
   });
 
-  it("toggles with Enter without closing the menu, exactly once", () => {
+  // The real event flow for menu keys: the keydown lands on the focused
+  // role="menu" container while aria-activedescendant names the active
+  // item; the item button never receives keyboard events itself.
+  const activeGroupId = () => {
+    const menu = screen.getByRole("menu");
+    const activeId = menu.getAttribute("aria-activedescendant");
+    expect(activeId).toBeTruthy();
+    return document.getElementById(activeId!)!.getAttribute("data-group-id");
+  };
+
+  it("toggles the active group with Enter on the menu container and keeps the menu open", () => {
     const onChange = jest.fn();
     renderFilter({
       groups: DEFAULT_ENABLED_GROUPS,
@@ -186,22 +206,33 @@ describe("AlertTimelineFilter", () => {
       onReset: jest.fn(),
     });
 
-    openMenu();
-    const comments = screen.getByRole("menuitemcheckbox", {
-      name: "Comments",
-    });
-    fireEvent.keyDown(comments, { key: "Enter" });
+    openMenuWithKeyboard();
+
+    // ArrowDown activation lands on the first registered group.
+    expect(activeGroupId()).toBe(GROUPS[0].id);
+    const activeId = screen
+      .getByRole("menu")
+      .getAttribute("aria-activedescendant");
+
+    fireEvent.keyDown(screen.getByRole("menu"), { key: "Enter" });
 
     expect(onChange).toHaveBeenCalledTimes(1);
     expect(onChange).toHaveBeenCalledWith({
       ...DEFAULT_ENABLED_GROUPS,
-      comments: true,
+      [GROUPS[0].id]: false,
     });
+    // The menu stays open so several groups can be toggled in one pass.
+    expect(
+      screen.getByRole("button", { name: "Filter events" })
+    ).toHaveAttribute("aria-expanded", "true");
     expect(screen.getByRole("menu")).toBeInTheDocument();
-    expect(comments).toBeInTheDocument();
+    // The active item is preserved across the toggle.
+    expect(
+      screen.getByRole("menu").getAttribute("aria-activedescendant")
+    ).toBe(activeId);
   });
 
-  it("toggles with Space without closing the menu, exactly once", () => {
+  it("toggles the active group with Space on the menu container and keeps the menu open", () => {
     const onChange = jest.fn();
     renderFilter({
       groups: DEFAULT_ENABLED_GROUPS,
@@ -209,35 +240,65 @@ describe("AlertTimelineFilter", () => {
       onReset: jest.fn(),
     });
 
-    openMenu();
-    const comments = screen.getByRole("menuitemcheckbox", {
-      name: "Comments",
-    });
-    fireEvent.keyDown(comments, { key: " " });
+    openMenuWithKeyboard();
+
+    expect(activeGroupId()).toBe(GROUPS[0].id);
+    const activeId = screen
+      .getByRole("menu")
+      .getAttribute("aria-activedescendant");
+
+    fireEvent.keyDown(screen.getByRole("menu"), { key: " " });
 
     expect(onChange).toHaveBeenCalledTimes(1);
     expect(onChange).toHaveBeenCalledWith({
       ...DEFAULT_ENABLED_GROUPS,
-      comments: true,
+      [GROUPS[0].id]: false,
     });
+    expect(
+      screen.getByRole("button", { name: "Filter events" })
+    ).toHaveAttribute("aria-expanded", "true");
     expect(screen.getByRole("menu")).toBeInTheDocument();
-    expect(comments).toBeInTheDocument();
+    expect(
+      screen.getByRole("menu").getAttribute("aria-activedescendant")
+    ).toBe(activeId);
   });
 
-  it("closes the menu on Escape from a group item", () => {
+  it("keeps the library reset behavior for Enter without an active group item", () => {
+    const onReset = jest.fn();
+    renderFilter({
+      groups: DEFAULT_ENABLED_GROUPS,
+      onChange: jest.fn(),
+      onReset,
+    });
+
+    // A plain click open leaves no active item.
+    openMenu();
+    expect(screen.getByRole("menu").getAttribute("aria-activedescendant")).toBe(
+      null
+    );
+
+    fireEvent.keyDown(screen.getByRole("menu"), { key: "Enter" });
+
+    // Nothing active to toggle: no group change fires, the menu closes as
+    // Headless UI does by default.
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+    expect(onReset).not.toHaveBeenCalled();
+  });
+
+  it("closes the menu on Escape from the menu container and refocuses the trigger", () => {
     renderFilter({
       groups: DEFAULT_ENABLED_GROUPS,
       onChange: jest.fn(),
       onReset: jest.fn(),
     });
 
-    openMenu();
-    fireEvent.keyDown(
-      screen.getByRole("menuitemcheckbox", { name: "Comments" }),
-      { key: "Escape" }
-    );
+    openMenuWithKeyboard();
+    fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
 
     expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Filter events" })
+    ).toHaveFocus();
   });
 
   it("resets to the default groups through onReset and closes the menu", () => {
