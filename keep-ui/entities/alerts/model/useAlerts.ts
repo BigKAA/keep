@@ -5,6 +5,16 @@ import { toDateObjectWithFallback } from "@/utils/helpers";
 import { useApi } from "@/shared/lib/hooks/useApi";
 import { useRevalidateMultiple } from "@/shared/lib/state-utils";
 
+// Builds an /alerts path for a fingerprint. Fingerprints may contain "/" or
+// URL special characters ("?" and "#"), so they must be fully
+// percent-encoded to match the backend {fingerprint:path} routes. The same
+// pattern is used by the alert comments endpoints. The suffix is appended
+// verbatim after the encoded fingerprint.
+export const buildAlertFingerprintPath = (
+  fingerprint: string,
+  suffix: string
+): string => `/alerts/${encodeURIComponent(fingerprint)}${suffix}`;
+
 export const useAlerts = () => {
   const api = useApi();
   const revalidateMultiple = useRevalidateMultiple();
@@ -17,7 +27,10 @@ export const useAlerts = () => {
     return useSWR<AlertDto[]>(
       () =>
         api.isReady() && selectedAlert
-          ? `/alerts/${selectedAlert.fingerprint}/history?provider_id=${
+          ? `${buildAlertFingerprintPath(
+              selectedAlert.fingerprint,
+              "/history"
+            )}?provider_id=${
               selectedAlert.providerId
             }&provider_type=${
               selectedAlert.source ? selectedAlert.source[0] : ""
@@ -110,8 +123,8 @@ export const useAlerts = () => {
           return null;
         }
         return query
-          ? `/alerts/${fingerprint}/audit?${query}`
-          : `/alerts/${fingerprint}/audit`;
+          ? `${buildAlertFingerprintPath(fingerprint, "/audit")}?${query}`
+          : buildAlertFingerprintPath(fingerprint, "/audit");
       },
       (url) => api.get(url),
       options

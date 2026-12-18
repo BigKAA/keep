@@ -30,7 +30,10 @@ import { Icon } from "@tremor/react";
 import { ProviderMethod } from "@/shared/api/providers";
 import type { AlertDto, ViewedAlert } from "@/entities/alerts/model";
 import { useProviders } from "@/utils/hooks/useProviders";
-import { useAlerts } from "@/entities/alerts/model/useAlerts";
+import {
+  buildAlertFingerprintPath,
+  useAlerts,
+} from "@/entities/alerts/model/useAlerts";
 import { useRouter } from "next/navigation";
 import { useApi } from "@/shared/lib/hooks/useApi";
 import { DropdownMenu } from "@/shared/ui";
@@ -436,7 +439,9 @@ export function AlertMenu({
           typeof alert.lastReceived === "string"
             ? alert.lastReceived
             : alert.lastReceived.toISOString();
-        await api.post(`/alerts/${fingerprint}/assign/${lastReceived}`);
+        await api.post(
+          buildAlertFingerprintPath(fingerprint, `/assign/${lastReceived}`)
+        );
         await mutate();
       }
     },
