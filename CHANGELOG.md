@@ -3,6 +3,18 @@
 All notable changes to this fork (BigKAA/keep) are documented in this file.
 Upstream changes are documented at https://github.com/keephq/keep/releases.
 
+## [0.55.0-bk-0.5-rc3] - 2026-12-18
+
+Fix found during the rc2 acceptance; includes everything from rc1 and rc2.
+
+### Fixed
+- Alert timeline filter: a status change made for several alerts at once
+  (bulk "Change status" on the Alerts page, `POST /alerts/batch_enrich`,
+  and incident status changes) is classified by its new status. Before,
+  the audit row of such a change was stored without the status, so a
+  change to "firing" was shown under "Other status changes" instead of
+  the transitions shown by default
+
 ## [0.55.0-bk-0.5-rc2] - 2026-12-18
 
 Fixes found during the rc1 stand acceptance; includes everything from rc1.
