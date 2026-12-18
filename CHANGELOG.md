@@ -25,11 +25,15 @@ to rc3). Supersedes v0.55.0-bk-0.4, which must not be deployed.
 - Database: the `alertaudit` table has two new nullable columns, `status`
   (the alert status after a status event) and `is_dedup` (marks "alert
   enriched" rows written by deduplication). The migration
-  `alert_audit_status_is_dedup` backfills existing rows in batches; the
-  first start on a large `alertaudit` table takes longer. Deploy the
-  upgrade with a single keep-api replica or the Recreate strategy, so
-  that the old version does not write rows without a status after the
-  backfill
+  `alert_audit_status_is_dedup` backfills existing rows in batches; keep-api
+  starts to serve requests only after the migration, so the first start on
+  a large `alertaudit` table takes longer. Deploy the upgrade so that the
+  old and the new version do not run at the same time (the Recreate
+  strategy in Kubernetes, or stop the old keep-api before starting the new
+  one; with RollingUpdate the old version overlaps the new one also with
+  one replica), otherwise the old version writes audit rows without a
+  status after the backfill. The release notes list the query that counts
+  such rows and the statements that repair them
 - Alert timeline (alert detail sidebar): the event groups are classified on
   the server. The UI sends the enabled group ids and renders what the
   server returns; when exactly 500 events are returned, a note says that
