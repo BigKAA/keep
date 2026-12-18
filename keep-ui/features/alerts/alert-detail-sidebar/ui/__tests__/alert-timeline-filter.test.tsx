@@ -20,15 +20,22 @@ const openMenu = () => {
   fireEvent.click(screen.getByRole("button", { name: "Filter events" }));
 };
 
+type RenderProps = {
+  groups: EnabledGroups;
+  onChange: (groups: EnabledGroups) => void;
+  onReset: () => void;
+};
+
+const renderFilter = (props: RenderProps) =>
+  render(<AlertTimelineFilter {...props} />);
+
 describe("AlertTimelineFilter", () => {
   it("exposes the trigger under the accessible name 'Filter events'", () => {
-    render(
-      <AlertTimelineFilter
-        groups={DEFAULT_ENABLED_GROUPS}
-        onChange={jest.fn()}
-        onReset={jest.fn()}
-      />
-    );
+    renderFilter({
+      groups: DEFAULT_ENABLED_GROUPS,
+      onChange: jest.fn(),
+      onReset: jest.fn(),
+    });
 
     const trigger = screen.getByRole("button", { name: "Filter events" });
     expect(trigger).toBeInTheDocument();
@@ -36,13 +43,11 @@ describe("AlertTimelineFilter", () => {
   });
 
   it("renders six groups with the enabled ones checked", () => {
-    render(
-      <AlertTimelineFilter
-        groups={DEFAULT_ENABLED_GROUPS}
-        onChange={jest.fn()}
-        onReset={jest.fn()}
-      />
-    );
+    renderFilter({
+      groups: DEFAULT_ENABLED_GROUPS,
+      onChange: jest.fn(),
+      onReset: jest.fn(),
+    });
 
     openMenu();
 
@@ -63,14 +68,63 @@ describe("AlertTimelineFilter", () => {
     ).not.toContainElement(checkIcons[0]);
   });
 
-  it("renders the menu inside the Headless UI portal root above the sidebar", () => {
-    render(
+  it("exposes the group items as menuitemcheckbox and the reset as menuitem", () => {
+    renderFilter({
+      groups: DEFAULT_ENABLED_GROUPS,
+      onChange: jest.fn(),
+      onReset: jest.fn(),
+    });
+
+    openMenu();
+
+    const groupItems = screen.getAllByRole("menuitemcheckbox");
+    expect(groupItems).toHaveLength(GROUPS.length);
+    expect(
+      groupItems.map((item) => item.textContent)
+    ).toEqual(GROUPS.map((group) => group.label));
+
+    // The reset action is a plain menu item, not a checkbox.
+    expect(screen.getAllByRole("menuitem")).toHaveLength(1);
+    expect(screen.getByRole("menuitem", { name: "Reset to default" })).toBeInTheDocument();
+  });
+
+  it("keeps aria-checked in sync with the groups across re-renders", () => {
+    const onChange = jest.fn();
+    const view = renderFilter({
+      groups: DEFAULT_ENABLED_GROUPS,
+      onChange,
+      onReset: jest.fn(),
+    });
+
+    openMenu();
+
+    const transitions = screen.getByRole("menuitemcheckbox", {
+      name: "Firing and resolved",
+    });
+    const comments = screen.getByRole("menuitemcheckbox", {
+      name: "Comments",
+    });
+    expect(transitions).toHaveAttribute("aria-checked", "true");
+    expect(comments).toHaveAttribute("aria-checked", "false");
+
+    view.rerender(
       <AlertTimelineFilter
-        groups={DEFAULT_ENABLED_GROUPS}
-        onChange={jest.fn()}
+        groups={{ ...DEFAULT_ENABLED_GROUPS, comments: true }}
+        onChange={onChange}
         onReset={jest.fn()}
       />
     );
+
+    expect(transitions).toHaveAttribute("aria-checked", "true");
+    expect(comments).toHaveAttribute("aria-checked", "true");
+  });
+
+  it("renders the menu inside the Headless UI portal root above the sidebar", () => {
+    renderFilter({
+      groups: DEFAULT_ENABLED_GROUPS,
+      onChange: jest.fn(),
+      onReset: jest.fn(),
+    });
 
     openMenu();
 
@@ -84,15 +138,13 @@ describe("AlertTimelineFilter", () => {
     ).not.toBeNull();
   });
 
-  it("toggles a disabled group through onChange and closes the menu", () => {
+  it("toggles a disabled group through onChange and keeps the menu open", () => {
     const onChange = jest.fn();
-    render(
-      <AlertTimelineFilter
-        groups={DEFAULT_ENABLED_GROUPS}
-        onChange={onChange}
-        onReset={jest.fn()}
-      />
-    );
+    renderFilter({
+      groups: DEFAULT_ENABLED_GROUPS,
+      onChange,
+      onReset: jest.fn(),
+    });
 
     openMenu();
     fireEvent.click(screen.getByText("Comments"));
@@ -102,21 +154,19 @@ describe("AlertTimelineFilter", () => {
       ...DEFAULT_ENABLED_GROUPS,
       comments: true,
     });
-    // Clicking an item closes the Headless UI menu.
-    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
-    expect(screen.queryByText("Comments")).not.toBeInTheDocument();
+    // Toggling groups must not close the menu, so several groups can be
+    // adjusted in one pass.
+    expect(screen.getByRole("menu")).toBeInTheDocument();
+    expect(screen.getByText("Comments")).toBeInTheDocument();
   });
 
-  it("toggles an enabled group off through onChange", () => {
+  it("toggles an enabled group off through onChange and keeps the menu open", () => {
     const onChange = jest.fn();
-    const groups: EnabledGroups = { ...DEFAULT_ENABLED_GROUPS };
-    render(
-      <AlertTimelineFilter
-        groups={groups}
-        onChange={onChange}
-        onReset={jest.fn()}
-      />
-    );
+    renderFilter({
+      groups: { ...DEFAULT_ENABLED_GROUPS },
+      onChange,
+      onReset: jest.fn(),
+    });
 
     openMenu();
     fireEvent.click(screen.getByText("Firing and resolved"));
@@ -125,21 +175,83 @@ describe("AlertTimelineFilter", () => {
       ...DEFAULT_ENABLED_GROUPS,
       transitions: false,
     });
+    expect(screen.getByRole("menu")).toBeInTheDocument();
   });
 
-  it("resets to the default groups through onReset", () => {
-    const onReset = jest.fn();
-    render(
-      <AlertTimelineFilter
-        groups={{ ...DEFAULT_ENABLED_GROUPS, comments: true }}
-        onChange={jest.fn()}
-        onReset={onReset}
-      />
-    );
+  it("toggles with Enter without closing the menu, exactly once", () => {
+    const onChange = jest.fn();
+    renderFilter({
+      groups: DEFAULT_ENABLED_GROUPS,
+      onChange,
+      onReset: jest.fn(),
+    });
 
     openMenu();
-    fireEvent.click(screen.getByText("Reset to default"));
+    const comments = screen.getByRole("menuitemcheckbox", {
+      name: "Comments",
+    });
+    fireEvent.keyDown(comments, { key: "Enter" });
+
+    expect(onChange).toHaveBeenCalledTimes(1);
+    expect(onChange).toHaveBeenCalledWith({
+      ...DEFAULT_ENABLED_GROUPS,
+      comments: true,
+    });
+    expect(screen.getByRole("menu")).toBeInTheDocument();
+    expect(comments).toBeInTheDocument();
+  });
+
+  it("toggles with Space without closing the menu, exactly once", () => {
+    const onChange = jest.fn();
+    renderFilter({
+      groups: DEFAULT_ENABLED_GROUPS,
+      onChange,
+      onReset: jest.fn(),
+    });
+
+    openMenu();
+    const comments = screen.getByRole("menuitemcheckbox", {
+      name: "Comments",
+    });
+    fireEvent.keyDown(comments, { key: " " });
+
+    expect(onChange).toHaveBeenCalledTimes(1);
+    expect(onChange).toHaveBeenCalledWith({
+      ...DEFAULT_ENABLED_GROUPS,
+      comments: true,
+    });
+    expect(screen.getByRole("menu")).toBeInTheDocument();
+    expect(comments).toBeInTheDocument();
+  });
+
+  it("closes the menu on Escape from a group item", () => {
+    renderFilter({
+      groups: DEFAULT_ENABLED_GROUPS,
+      onChange: jest.fn(),
+      onReset: jest.fn(),
+    });
+
+    openMenu();
+    fireEvent.keyDown(
+      screen.getByRole("menuitemcheckbox", { name: "Comments" }),
+      { key: "Escape" }
+    );
+
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+  });
+
+  it("resets to the default groups through onReset and closes the menu", () => {
+    const onReset = jest.fn();
+    renderFilter({
+      groups: { ...DEFAULT_ENABLED_GROUPS, comments: true },
+      onChange: jest.fn(),
+      onReset,
+    });
+
+    openMenu();
+    fireEvent.click(screen.getByRole("menuitem", { name: "Reset to default" }));
 
     expect(onReset).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
   });
 });

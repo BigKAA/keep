@@ -18,6 +18,20 @@ import "@/shared/ui/DropdownMenu/DropdownMenu.css";
 // The root must render an element: with Sentry's prop instrumentation a
 // prop-less Menu renders a Fragment and crashes the page (Headless UI
 // cannot forward the data-* props onto a Fragment).
+
+// Headless UI 2.2.0 MenuItem hard-codes role="menuitem" in the props it
+// merges onto the rendered element, and its mergeProps lets those library
+// props overwrite a role passed from the outside. The checkbox semantics
+// are therefore applied through a ref callback, which runs after React has
+// committed the library's role attribute, so role="menuitemcheckbox" wins
+// without a re-render fight (aria-checked, in contrast, is forwarded
+// untouched by the library).
+const setCheckboxItemRole = (element: HTMLElement | null) => {
+  if (element) {
+    element.setAttribute("role", "menuitemcheckbox");
+  }
+};
+
 type AlertTimelineFilterProps = {
   groups: EnabledGroups;
   onChange: (groups: EnabledGroups) => void;
@@ -49,10 +63,35 @@ export const AlertTimelineFilter: React.FC<AlertTimelineFilterProps> = ({
         {GROUPS.map((group) => (
           <MenuItem key={group.id}>
             {({ focus }) => (
+              // The menuitemcheckbox role is applied imperatively through
+              // the ref below because Headless UI overwrites a role prop;
+              // the lint rule cannot see that role, hence the suppression.
+              // eslint-disable-next-line jsx-a11y/role-supports-aria-props
               <button
                 type="button"
                 className={itemClassName(focus)}
-                onClick={() => handleToggle(group.id)}
+                aria-checked={Boolean(groups[group.id])}
+                ref={setCheckboxItemRole}
+                onClick={(event) => {
+                  // Headless UI closes the menu from its own click handler
+                  // and skips the remaining handlers in the chain once
+                  // defaultPrevented is set, so preventing the default here
+                  // keeps the menu open while groups are toggled.
+                  event.preventDefault();
+                  handleToggle(group.id);
+                }}
+                onKeyDown={(event) => {
+                  // The MenuItems keydown handler closes the menu on Enter
+                  // and Space and then clicks the focused item. Swallow both
+                  // keys here so the menu stays open and the toggle runs
+                  // exactly once; Escape, the arrow keys and Tab keep their
+                  // default menu handling.
+                  if (event.key === "Enter" || event.key === " ") {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    handleToggle(group.id);
+                  }
+                }}
               >
                 {groups[group.id] && (
                   <CheckIcon
