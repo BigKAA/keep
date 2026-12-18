@@ -3,6 +3,22 @@
 All notable changes to this fork (BigKAA/keep) are documented in this file.
 Upstream changes are documented at https://github.com/keephq/keep/releases.
 
+## [0.55.0-bk-0.5-rc2] - 2026-12-18
+
+Fixes found during the rc1 stand acceptance; includes everything from rc1.
+
+### Fixed
+- Alert timeline filter: the menu stays open when groups are toggled
+  with the mouse or with Enter and Space. Before, every toggle changed
+  the number of events, the timeline card was re-created together with
+  the menu, and the new menu started closed
+- Alerts with "/" in the fingerprint: the UI sends the slashes as plain
+  path segments instead of "%2F", for the timeline, history, assign and
+  comments requests. Gateways with path normalization (for example
+  Envoy Gateway with its default escapedSlashesAction setting) answer an
+  encoded slash with a redirect that carries no CORS headers, so the
+  browser request failed before the fix
+
 ## [0.55.0-bk-0.5-rc1] - 2026-12-18
 
 Release candidate of the audit fixes for v0.55.0-bk-0.4 (findings 3.1-3.5
