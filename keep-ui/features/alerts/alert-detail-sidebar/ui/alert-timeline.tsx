@@ -6,10 +6,10 @@ import { AlertDto, AuditEvent } from "@/entities/alerts/model";
 import { getInitials } from "@/components/navbar/UserAvatar";
 import { DynamicImageProviderIcon } from "@/components/ui";
 import {
-  assignGroup,
   areAllGroupsEnabled,
   EnabledGroups,
   GROUPS,
+  TIMELINE_LIMIT,
 } from "../lib/timeline-groups";
 import { AlertTimelineFilter } from "./alert-timeline-filter";
 
@@ -39,12 +39,9 @@ export const AlertTimeline: React.FC<AlertTimelineProps> = ({
   onGroupsChange,
   onReset,
 }) => {
-  // The server already filtered by actions; this is the final split for
-  // events that share an action value (transitions vs status, enrichment
-  // vs dedup).
-  const filteredAuditData = auditData.filter(
-    (event) => groups[assignGroup(event)]
-  );
+  // The backend applies the group filter in SQL before the limit and
+  // returns only events of the requested groups; every received event is
+  // rendered as is.
   const allGroupsEnabled = areAllGroupsEnabled(groups);
 
   // Default audit event if no audit data is available
@@ -59,8 +56,8 @@ export const AlertTimeline: React.FC<AlertTimelineProps> = ({
       ]
     : [];
 
-  const auditContent = filteredAuditData.length
-    ? filteredAuditData
+  const auditContent = auditData.length
+    ? auditData
     : allGroupsEnabled
       ? defaultAuditEvent
       : [];
@@ -100,6 +97,10 @@ export const AlertTimeline: React.FC<AlertTimelineProps> = ({
 
   const showEmptyFilterState =
     !isLoading && !auditContent.length && !allGroupsEnabled;
+  // A full window means older matching events may exist beyond the server's
+  // limit; there is no truncation flag in the response, so the exact count
+  // is the signal.
+  const isFullWindow = !isLoading && auditData.length === TIMELINE_LIMIT;
 
   return (
     <div className="flex flex-col gap-4">
@@ -122,6 +123,15 @@ export const AlertTimeline: React.FC<AlertTimelineProps> = ({
           />
         </div>
       </div>
+      {isFullWindow && (
+        <p
+          className="text-xs text-gray-500"
+          data-testid="timeline-window-banner"
+        >
+          Showing the latest {TIMELINE_LIMIT} matching events. Older matching
+          events are not shown.
+        </p>
+      )}
       <Card className="max-h-[500px] overflow-y-auto p-0">
         {isLoading ? (
           <div className="flex justify-center items-center h-full">

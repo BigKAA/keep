@@ -8,8 +8,9 @@ import { AlertTimelineFilter } from "./alert-timeline-filter";
 import { useAlerts } from "@/entities/alerts/model/useAlerts";
 import {
   DEFAULT_ENABLED_GROUPS,
+  TIMELINE_LIMIT,
+  enabledGroupIds,
   EnabledGroups,
-  requestedActions,
 } from "../lib/timeline-groups";
 import { useLocalStorage } from "@/utils/hooks/useLocalStorage";
 import { TopologyMap } from "@/app/(keep)/topology/ui/map";
@@ -64,14 +65,20 @@ export const AlertSidebar = ({
     "timeline-groups",
     DEFAULT_ENABLED_GROUPS
   );
-  const auditQuery = useMemo(
-    () =>
-      new URLSearchParams({
-        actions: requestedActions(timelineGroups).join(","),
-        limit: "500",
-      }).toString(),
-    [timelineGroups]
-  );
+  // The backend classifies audit events into the groups and applies the
+  // filter in SQL before the limit, so the client only sends the enabled
+  // group ids. With no group enabled the request is skipped entirely
+  // (null SWR key) and the timeline shows its empty state.
+  const auditQuery = useMemo(() => {
+    const groups = enabledGroupIds(timelineGroups);
+    if (!groups.length) {
+      return null;
+    }
+    return new URLSearchParams({
+      groups: groups.join(","),
+      limit: String(TIMELINE_LIMIT),
+    }).toString();
+  }, [timelineGroups]);
   const {
     data: auditData,
     isLoading,

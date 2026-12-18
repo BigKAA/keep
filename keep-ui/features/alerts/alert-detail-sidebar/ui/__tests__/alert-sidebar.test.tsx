@@ -118,8 +118,6 @@ const auditEvent = (
 const lastQuery = () =>
   new URLSearchParams(mockUseAlertAudit.mock.calls.at(-1)?.[2] ?? "");
 
-const lastQueryActions = () => lastQuery().get("actions")?.split(",") ?? [];
-
 describe("AlertSidebar comments wiring", () => {
   beforeEach(() => {
     window.localStorage.clear();
@@ -169,7 +167,7 @@ describe("AlertSidebar timeline filter", () => {
     setAuditData([]);
   });
 
-  it("requests the audit with the enabled groups' actions and limit 500", () => {
+  it("requests the audit with the enabled groups and limit 500", () => {
     renderSidebar();
 
     expect(mockUseAlertAudit).toHaveBeenLastCalledWith(
@@ -177,32 +175,68 @@ describe("AlertSidebar timeline filter", () => {
       { revalidateOnFocus: false },
       expect.any(String)
     );
+    expect(lastQuery().get("groups")).toBe("transitions");
     expect(lastQuery().get("limit")).toBe("500");
-    const actions = lastQueryActions();
-    expect(actions).toContain("alert was triggered");
-    expect(actions).not.toContain("alert acknowledged");
   });
 
-  it("respects groups stored in localStorage and filters the rows", () => {
+  it("respects groups stored in localStorage when building the query", () => {
     setStoredGroups({
       ...DEFAULT_ENABLED_GROUPS,
       transitions: false,
       comments: true,
     });
-    setAuditData([
-      auditEvent("1", "alert was triggered", { status: "firing" }),
-      auditEvent("2", "a comment was added to the alert"),
-    ]);
 
     renderSidebar();
 
+    expect(lastQuery().get("groups")).toBe("comments");
+    expect(lastQuery().get("limit")).toBe("500");
+  });
+
+  it("sends no audit request when every group is disabled", () => {
+    setStoredGroups(
+      Object.fromEntries(GROUPS.map((group) => [group.id, false]))
+    );
+
+    renderSidebar();
+
+    // A null query keeps the SWR key null, so no fetch happens.
+    expect(mockUseAlertAudit).toHaveBeenLastCalledWith(
+      "fp-1",
+      { revalidateOnFocus: false },
+      null
+    );
     expect(
-      screen.getByText("a comment was added to the alert")
+      screen.getByText("No events in the selected groups")
     ).toBeInTheDocument();
-    expect(screen.queryByText("alert was triggered")).not.toBeInTheDocument();
-    const actions = lastQueryActions();
-    expect(actions).toContain("a comment was added to the alert");
-    expect(actions).not.toContain("alert was triggered");
+  });
+
+  it("changes the query when a group is toggled in the filter menu", () => {
+    renderSidebar();
+
+    expect(lastQuery().get("groups")).toBe("transitions");
+
+    // The filter is a Headless UI MenuButton toggling on click.
+    fireEvent.click(screen.getByRole("button", { name: "Filter events" }));
+    fireEvent.click(screen.getByText("Comments"));
+
+    expect(lastQuery().get("groups")).toBe("transitions,comments");
+    expect(lastQuery().get("limit")).toBe("500");
+  });
+
+  it("renders every received event without client-side group filtering", () => {
+    // The backend applies the group filter in SQL before the limit, so the
+    // timeline renders whatever comes back, even rows outside the requested
+    // groups.
+    setStoredGroups({
+      ...DEFAULT_ENABLED_GROUPS,
+      transitions: false,
+      comments: true,
+    });
+    setAuditData([auditEvent("1", "alert was triggered", { status: "firing" })]);
+
+    renderSidebar();
+
+    expect(screen.getByText("alert was triggered")).toBeInTheDocument();
   });
 
   it("shows the empty state with a shortcut for an empty response with a partial filter", () => {
@@ -214,13 +248,11 @@ describe("AlertSidebar timeline filter", () => {
 
     fireEvent.click(screen.getByText("Show all groups"));
 
-    // Every group is enabled now, so their actions are requested.
-    const actions = lastQueryActions();
-    expect(actions).toContain("alert acknowledged");
-    expect(actions).toContain("a comment was added to the alert");
-    expect(actions).toHaveLength(
-      new Set(GROUPS.flatMap((group) => group.actions)).size
+    // Every group is enabled now, so all their ids are requested.
+    expect(lastQuery().get("groups")).toBe(
+      GROUPS.map((group) => group.id).join(",")
     );
+    expect(lastQuery().get("limit")).toBe("500");
   });
 
   it("keeps the synthetic entry for an empty response with all groups enabled", () => {
@@ -234,22 +266,38 @@ describe("AlertSidebar timeline filter", () => {
     ).not.toBeInTheDocument();
   });
 
-  it("changes the query when a group is toggled in the filter menu", () => {
+  it("shows the window banner only when the response fills the limit", () => {
+    setAuditData(
+      Array.from({ length: 500 }, (_, index) =>
+        auditEvent(`event-${index}`, "alert was triggered", {
+          status: "firing",
+        })
+      )
+    );
+
     renderSidebar();
 
-    const actionsBefore = lastQueryActions();
-    expect(actionsBefore).not.toContain("a comment was added to the alert");
+    const banner = screen.getByTestId("timeline-window-banner");
+    expect(banner).toBeInTheDocument();
+    expect(banner.textContent).toContain(
+      "Showing the latest 500 matching events"
+    );
+    expect(banner.textContent).toContain(
+      "Older matching events are not shown"
+    );
+  });
 
-    // The filter is a Headless UI MenuButton toggling on click.
-    fireEvent.click(screen.getByRole("button", { name: "Filter events" }));
-    fireEvent.click(screen.getByText("Comments"));
+  it("does not show the window banner below the limit", () => {
+    setAuditData(
+      Array.from({ length: 499 }, (_, index) =>
+        auditEvent(`event-${index}`, "alert was triggered", {
+          status: "firing",
+        })
+      )
+    );
 
-    const actions = lastQueryActions();
-    // Enabling a group requests its whole action list.
-    expect(actions).toContain("a comment was added to the alert");
-    expect(actions).toContain("a comment was removed from the alert");
-    expect(actions).toContain("a comment was edited");
-    expect(actions).not.toContain("alert acknowledged");
-    expect(lastQuery().get("limit")).toBe("500");
+    renderSidebar();
+
+    expect(screen.queryByTestId("timeline-window-banner")).not.toBeInTheDocument();
   });
 });
