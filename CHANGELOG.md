@@ -3,6 +3,42 @@
 All notable changes to this fork (BigKAA/keep) are documented in this file.
 Upstream changes are documented at https://github.com/keephq/keep/releases.
 
+## [0.55.0-bk-0.5-rc1] - 2026-12-18
+
+Release candidate of the audit fixes for v0.55.0-bk-0.4 (findings 3.1-3.5
+of the release audit).
+
+### Added
+- REST API: GET /alerts/{fingerprint}/audit accepts the optional query
+  parameter `groups` (comma-separated timeline group ids: `transitions`,
+  `status`, `comments`, `enrichment`, `dedup`, `service`). The filter is
+  applied in SQL before the limit, so events of the requested groups are
+  never pushed out of the window by events of other groups. The response is
+  a plain list without the " xN" collapse; an empty result is 200 []
+- REST API: `GET /alerts/{fingerprint}/audit`,
+  `GET /alerts/{fingerprint}/history` and
+  `POST /alerts/{fingerprint}/assign/{last_received}` accept fingerprints
+  that contain "/" or URL special characters
+
+### Changed
+- Database: the `alertaudit` table has two new nullable columns, `status`
+  (the alert status after a status event) and `is_dedup` (marks "alert
+  enriched" rows written by deduplication). The migration
+  `alert_audit_status_is_dedup` backfills existing rows in batches; the
+  first start on a large `alertaudit` table takes longer
+- Alert timeline (alert detail sidebar): the event groups are classified on
+  the server. The UI sends the enabled group ids and renders what the
+  server returns; when exactly 500 events are returned, a note says that
+  older matching events are not shown
+
+### Fixed
+- Alert timeline filter: firing and resolved transitions are no longer
+  lost when newer status changes (for example acknowledgements) fill the
+  window (audit finding 3.1)
+- Alert timeline filter menu: the items have the role "menuitemcheckbox"
+  with "aria-checked", and the menu stays open when groups are toggled by
+  mouse or keyboard (audit finding 3.4)
+
 ## [0.55.0-bk-0.4] - 2026-12-18
 
 Fork release: two customer fixes for the Alerts page, accepted by the
