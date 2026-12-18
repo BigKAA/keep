@@ -1392,7 +1392,7 @@ def get_multiple_fingerprint_alert_audit(
 
 
 @router.get(
-    "/{fingerprint}/audit",
+    "/{fingerprint:path}/audit",
     description="Get alert timeline audit trail",
 )
 def get_alert_audit(
