@@ -14,9 +14,6 @@ Covers:
 - the audit groups filter and the limit on such a fingerprint;
 - 404 for an unknown fingerprint that merely extends the path.
 
-The /history and /assign/{last_received} routes are covered in the
-follow-up commit that switches them to {fingerprint:path} (D2).
-
 GET /alerts/{fingerprint} (no suffix) is intentionally out of scope here:
 a "{fingerprint:path}" variant of it would swallow the suffix routes
 declared after it (e.g. /alerts/ns/app/svc/audit would match
@@ -29,6 +26,8 @@ from urllib.parse import quote
 
 import pytest
 
+from keep.api.core.db import get_enrichment
+from keep.api.core.dependencies import SINGLE_TENANT_UUID
 from keep.api.models.action_type import ActionType
 from keep.api.models.alert import AlertStatus
 from tests.fixtures.client import client, test_app  # noqa: F401
@@ -112,3 +111,49 @@ def test_audit_unknown_slashed_fingerprint_is_404(db_session, client, test_app):
 
     assert response.status_code == 404
     assert response.json() == {"detail": "Alert not found"}
+
+
+@pytest.mark.parametrize("test_app", ["NO_AUTH"], indirect=True)
+def test_history_works_with_slashed_fingerprint(
+    db_session, client, test_app, create_alert
+):
+    fp = "ns/app/svc"
+    create_alert(fp, AlertStatus.FIRING, datetime.now(timezone.utc))
+
+    response = _history(client, fp)
+
+    assert response.status_code == 200
+    history = response.json()
+    assert len(history) == 1
+    assert history[0]["fingerprint"] == fp
+
+
+@pytest.mark.parametrize("test_app", ["NO_AUTH"], indirect=True)
+def test_history_works_with_special_characters_fingerprint(
+    db_session, client, test_app, create_alert
+):
+    fp = "weird?a=b#c"
+    create_alert(fp, AlertStatus.FIRING, datetime.now(timezone.utc))
+
+    response = _history(client, fp)
+
+    assert response.status_code == 200
+    assert [alert["fingerprint"] for alert in response.json()] == [fp]
+
+
+@pytest.mark.parametrize("test_app", ["NO_AUTH"], indirect=True)
+def test_assign_works_with_slashed_fingerprint(
+    db_session, client, test_app, create_alert
+):
+    fp = "ns/app/svc"
+    create_alert(fp, AlertStatus.FIRING, datetime.now(timezone.utc))
+
+    response = _assign(client, fp)
+
+    assert response.status_code == 200
+    assert response.json() == {"status": "ok"}
+
+    # the assignment wrote an enrichment for the slashed fingerprint
+    enrichment = get_enrichment(SINGLE_TENANT_UUID, fp)
+    assert enrichment is not None
+    assert "assignees" in enrichment.enrichments

@@ -327,7 +327,7 @@ def get_alerts_by_fingerprints_batch(
     )
 
 
-@router.get("/{fingerprint}/history", description="Get alert history")
+@router.get("/{fingerprint:path}/history", description="Get alert history")
 def get_alert_history(
     fingerprint: str,
     authenticated_entity: AuthenticatedEntity = Depends(
@@ -432,7 +432,7 @@ def delete_alert(
 
 
 @router.post(
-    "/{fingerprint}/assign/{last_received}", description="Assign alert to user"
+    "/{fingerprint:path}/assign/{last_received}", description="Assign alert to user"
 )
 def assign_alert(
     fingerprint: str,
