@@ -82,6 +82,7 @@ from keep.api.models.alert import (
     UnEnrichAlertRequestBody,
 )
 from keep.api.models.alert_audit import AlertAuditDto
+from keep.api.models.alert_audit_groups import parse_groups
 from keep.api.models.db.alert import AlertAudit, AlertComment
 from keep.api.models.db.incident import IncidentStatus
 from keep.api.models.db.rule import ResolveOn
@@ -1404,6 +1405,14 @@ def get_alert_audit(
             "Unknown values are ignored."
         ),
     ),
+    groups: Optional[str] = Query(
+        None,
+        description=(
+            "Comma-separated timeline group ids to filter by, e.g. "
+            '"transitions,comments". Unknown ids are rejected with a 400. '
+            "Cannot be combined with actions."
+        ),
+    ),
     limit: int = Query(
         50,
         ge=1,
@@ -1428,15 +1437,27 @@ def get_alert_audit(
             action.strip() for action in actions.split(",") if action.strip()
         ]
 
+    group_ids = None
+    try:
+        group_ids = parse_groups(groups)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    if group_ids and action_list:
+        raise HTTPException(
+            status_code=400,
+            detail="Either groups or actions can be provided at once",
+        )
+
     alert_audit = get_alert_audit_db(
-        tenant_id, fingerprint, limit=limit, actions=action_list
+        tenant_id, fingerprint, limit=limit, actions=action_list, groups=group_ids
     )
 
     if not alert_audit:
         # Legacy behavior: an alert with no audit rows at all is a 404.
-        # With an actions filter the UI asks for transitions only, so an
-        # empty result is a valid answer (200 []).
-        if not action_list:
+        # With a filter (actions or groups) the UI asks for a subset only,
+        # so an empty result is a valid answer (200 []).
+        if not action_list and not group_ids:
             raise HTTPException(status_code=404, detail="Alert not found")
         return []
 
@@ -1444,7 +1465,7 @@ def get_alert_audit(
     # unfiltered (legacy) response; a filtered response returns every row
     # individually.
     return AlertAuditDto.from_orm_list(
-        alert_audit, collapse_duplicates=not action_list
+        alert_audit, collapse_duplicates=not (action_list or group_ids)
     )
 
 

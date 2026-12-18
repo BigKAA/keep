@@ -63,6 +63,7 @@ from keep.api.models.ai_external import (
     ExternalAIConfigAndMetadataDto,
 )
 from keep.api.models.alert import AlertStatus
+from keep.api.models.alert_audit_groups import build_groups_filter
 from keep.api.models.db.action import Action
 from keep.api.models.db.ai_external import *  # pylint: disable=unused-wildcard-import
 from keep.api.models.db.alert import *  # pylint: disable=unused-wildcard-import
@@ -3780,6 +3781,7 @@ def get_alert_audit(
     fingerprint: str | list[str],
     limit: int = 50,
     actions: list[str] | None = None,
+    groups: list[str] | None = None,
 ) -> List[AlertAudit]:
     """
     Get the alert audit for the given fingerprint(s).
@@ -3790,6 +3792,10 @@ def get_alert_audit(
         limit (int, optional): the maximum number of alert audits to return. Defaults to 50.
         actions (list[str], optional): filter by these AlertAudit.action values
             (applied to the single-fingerprint query only). Defaults to None (no filter).
+        groups (list[str], optional): filter by these timeline group ids
+            (keep.api.models.alert_audit_groups, applied to the
+            single-fingerprint query only, before the limit). Mutually
+            exclusive with actions. Defaults to None (no filter).
 
     Returns:
         List[AlertAudit]: the alert audit for the given fingerprint(s)
@@ -3813,6 +3819,8 @@ def get_alert_audit(
             )
             if actions:
                 query = query.where(AlertAudit.action.in_(actions))
+            if groups:
+                query = query.where(build_groups_filter(groups))
             query = query.limit(limit)
 
         # Execute the query and fetch all results

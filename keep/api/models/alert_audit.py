@@ -87,7 +87,12 @@ class AlertAuditDto(BaseModel):
             action=alert_audit.action,
             user_id=alert_audit.user_id,
             description=alert_audit.description,
-            status=derive_status(alert_audit.action, alert_audit.description),
+            # the stored status wins; rows written before the column existed
+            # fall back to parsing it out of the stored description
+            status=(
+                alert_audit.status
+                or derive_status(alert_audit.action, alert_audit.description)
+            ),
             mentions=mentions_data,
         )
 
