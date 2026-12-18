@@ -329,8 +329,8 @@ class AlertAudit(SQLModel, table=True):
     # written before the column existed
     status: Optional[str] = Field(default=None)
     # True only for "alert enriched" rows written by deduplication, False for
-    # the other "alert enriched" rows written by _enrich_entity, None for all
-    # other rows
+    # the other "alert enriched" rows written by the enrichment paths
+    # (_enrich_entity and batch_enrich), None for all other rows
     is_dedup: Optional[bool] = Field(default=None)
 
     mentions: list["CommentMention"] = Relationship(
@@ -349,9 +349,10 @@ class AlertAudit(SQLModel, table=True):
 def alert_audit_status(status) -> Optional[str]:
     """The alert status to store in AlertAudit.status, or None when the
     value is not a valid AlertStatus. Used by the status-bearing audit
-    write paths (process_event_task and _enrich_entity); all other audit
-    rows keep the column NULL. Accepts the enum member or its value, so
-    both the DTO field and raw enrichment dicts can be passed as-is.
+    write paths (process_event_task, _enrich_entity and batch_enrich);
+    all other audit rows keep the column NULL. Accepts the enum member
+    or its value, so both the DTO field and raw enrichment dicts can be
+    passed as-is.
     """
     if status is None:
         return None

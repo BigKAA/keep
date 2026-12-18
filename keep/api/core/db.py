@@ -1279,6 +1279,31 @@ def add_audit(
     return audit
 
 
+def _audit_classifying_columns(
+    action_type: ActionType, enrichments: dict, is_dedup_enrichment=False
+) -> tuple[Optional[str], Optional[bool]]:
+    """The AlertAudit.status / AlertAudit.is_dedup values for audit rows
+    written by the enrichment paths: status-bearing actions carry the new
+    status in the enrichments, validated against AlertStatus (invalid
+    values become NULL); is_dedup applies only to "alert enriched" rows
+    (D8: every other action keeps the column NULL)."""
+    audit_status = (
+        alert_audit_status(enrichments.get("status"))
+        if action_type
+        in (
+            ActionType.MANUAL_STATUS_CHANGE,
+            ActionType.API_STATUS_CHANGE,
+            ActionType.MANUAL_RESOLVE,
+            ActionType.API_AUTOMATIC_RESOLVE,
+        )
+        else None
+    )
+    audit_is_dedup = (
+        is_dedup_enrichment if action_type == ActionType.GENERIC_ENRICH else None
+    )
+    return audit_status, audit_is_dedup
+
+
 def _enrich_entity(
     session,
     tenant_id,
@@ -1306,22 +1331,8 @@ def _enrich_entity(
             classified as a deduplication event on the timeline.
     """
     enrichment = get_enrichment_with_session(session, tenant_id, fingerprint)
-    # status-bearing audit actions carry the new status in the enrichments;
-    # is_dedup applies only to "alert enriched" rows (D8: every other action
-    # keeps the column NULL)
-    audit_status = (
-        alert_audit_status(enrichments.get("status"))
-        if action_type
-        in (
-            ActionType.MANUAL_STATUS_CHANGE,
-            ActionType.API_STATUS_CHANGE,
-            ActionType.MANUAL_RESOLVE,
-            ActionType.API_AUTOMATIC_RESOLVE,
-        )
-        else None
-    )
-    audit_is_dedup = (
-        is_dedup_enrichment if action_type == ActionType.GENERIC_ENRICH else None
+    audit_status, audit_is_dedup = _audit_classifying_columns(
+        action_type, enrichments, is_dedup_enrichment
     )
     if enrichment:
         # if force - override exisitng enrichments. being used to dispose enrichments if necessary
@@ -1430,6 +1441,12 @@ def batch_enrich(
         # Prepare bulk operations
         to_create = []
         audit_entries = []
+        # same audit classification as _enrich_entity (is_dedup_enrichment
+        # stays False: the batch path has no dedup caller), so status
+        # changes land in the timeline groups the same way
+        audit_status, audit_is_dedup = _audit_classifying_columns(
+            action_type, enrichments
+        )
 
         for fingerprint in fingerprints:
             existing = existing_enrichments.get(fingerprint)
@@ -1452,6 +1469,8 @@ def batch_enrich(
                         user_id=action_callee,
                         action=action_type.value,
                         description=action_description,
+                        status=audit_status,
+                        is_dedup=audit_is_dedup,
                     )
                 )
 
