@@ -9,6 +9,7 @@ from sqlalchemy_utils import UUIDType
 from sqlmodel import JSON, TEXT, Column, Field, Index, Relationship, SQLModel
 
 from keep.api.core.config import config
+from keep.api.models.alert import AlertStatus
 from keep.api.models.db.helpers import DATETIME_COLUMN_TYPE, NULL_FOR_DELETED_AT
 from keep.api.models.db.incident import Incident
 from keep.api.models.db.tenant import Tenant
@@ -343,6 +344,21 @@ class AlertAudit(SQLModel, table=True):
         Index("ix_alert_audit_tenant_id_fingerprint", "tenant_id", "fingerprint"),
         Index("ix_alert_audit_timestamp", "timestamp"),
     )
+
+
+def alert_audit_status(status) -> Optional[str]:
+    """The alert status to store in AlertAudit.status, or None when the
+    value is not a valid AlertStatus. Used by the status-bearing audit
+    write paths (process_event_task and _enrich_entity); all other audit
+    rows keep the column NULL. Accepts the enum member or its value, so
+    both the DTO field and raw enrichment dicts can be passed as-is.
+    """
+    if status is None:
+        return None
+    try:
+        return AlertStatus(status).value
+    except ValueError:
+        return None
 
 
 class CommentMention(SQLModel, table=True):

@@ -1288,6 +1288,7 @@ def _enrich_entity(
     action_description: str,
     force=False,
     audit_enabled=True,
+    is_dedup_enrichment=False,
 ):
     """
     Enrich an alert with the provided enrichments.
@@ -1298,8 +1299,29 @@ def _enrich_entity(
         fingerprint (str): The alert fingerprint to filter the alert enrichments by.
         enrichments (dict): The enrichments to add to the alert.
         force (bool): Whether to force the enrichment to be updated. This is used to dispose enrichments if necessary.
+        audit_enabled (bool): Whether to write an audit row for this enrichment.
+        is_dedup_enrichment (bool): True only when the caller is the
+            deduplication path, so the "alert enriched" audit row is
+            classified as a deduplication event on the timeline.
     """
     enrichment = get_enrichment_with_session(session, tenant_id, fingerprint)
+    # status-bearing audit actions carry the new status in the enrichments;
+    # is_dedup applies only to "alert enriched" rows (D8: every other action
+    # keeps the column NULL)
+    audit_status = (
+        alert_audit_status(enrichments.get("status"))
+        if action_type
+        in (
+            ActionType.MANUAL_STATUS_CHANGE,
+            ActionType.API_STATUS_CHANGE,
+            ActionType.MANUAL_RESOLVE,
+            ActionType.API_AUTOMATIC_RESOLVE,
+        )
+        else None
+    )
+    audit_is_dedup = (
+        is_dedup_enrichment if action_type == ActionType.GENERIC_ENRICH else None
+    )
     if enrichment:
         # if force - override exisitng enrichments. being used to dispose enrichments if necessary
         if force:
@@ -1322,6 +1344,8 @@ def _enrich_entity(
                 user_id=action_callee,
                 action=action_type.value,
                 description=action_description,
+                status=audit_status,
+                is_dedup=audit_is_dedup,
             )
             session.add(audit)
         session.commit()
@@ -1344,6 +1368,8 @@ def _enrich_entity(
                     user_id=action_callee,
                     action=action_type.value,
                     description=action_description,
+                    status=audit_status,
+                    is_dedup=audit_is_dedup,
                 )
                 session.add(audit)
             session.commit()
@@ -1469,6 +1495,7 @@ def enrich_entity(
     session=None,
     force=False,
     audit_enabled=True,
+    is_dedup_enrichment=False,
 ):
     with existed_or_new_session(session) as session:
         return _enrich_entity(
@@ -1481,6 +1508,7 @@ def enrich_entity(
             action_description,
             force=force,
             audit_enabled=audit_enabled,
+            is_dedup_enrichment=is_dedup_enrichment,
         )
 
 
