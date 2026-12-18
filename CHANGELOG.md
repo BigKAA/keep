@@ -3,6 +3,36 @@
 All notable changes to this fork (BigKAA/keep) are documented in this file.
 Upstream changes are documented at https://github.com/keephq/keep/releases.
 
+## [0.55.0-bk-0.4] - 2026-12-18
+
+Fork release: two customer fixes for the Alerts page, accepted by the
+customer on the lab stand. Supersedes rc1..rc3 (content identical to
+rc3).
+
+### Added
+- Alert timeline (alert detail sidebar): the card shows only firing and
+  resolved transitions by default. A filter button next to Refresh (the
+  accessible name "Filter events") toggles six event groups - firing and
+  resolved (on by default), other status changes, comments, enrichment,
+  deduplication, service events. The selection is stored per user in the
+  browser; "Reset to default" restores the default set. Consecutive
+  transitions are never collapsed into " xN" rows
+- REST API: GET /alerts/{fingerprint}/audit accepts the optional query
+  parameters `actions` (comma-separated action values; unknown values
+  are ignored; applied before the limit) and `limit` (1..500, default
+  50). With a non-empty `actions` filter adjacent duplicates are not
+  collapsed and an empty result is 200 [] instead of 404. Without
+  `actions` the response is unchanged
+- REST API: every audit event in the response carries the additive field
+  `status` (the status after the event, or null) for the triggered,
+  resolve and status-change actions
+
+### Fixed
+- Alerts table: "Format time" and "Format list" chosen in the column
+  header menu now apply to the cells in user-created alert groups
+  (presets with server-side column configuration); before the fix the
+  setting was saved but the cells kept the default format
+
 ## [0.55.0-bk-0.4-rc3] - 2026-12-18
 
 Second fix from the stand acceptance; includes everything from rc2.
