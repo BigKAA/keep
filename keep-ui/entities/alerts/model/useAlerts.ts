@@ -5,15 +5,20 @@ import { toDateObjectWithFallback } from "@/utils/helpers";
 import { useApi } from "@/shared/lib/hooks/useApi";
 import { useRevalidateMultiple } from "@/shared/lib/state-utils";
 
-// Builds an /alerts path for a fingerprint. Fingerprints may contain "/" or
-// URL special characters ("?" and "#"), so they must be fully
-// percent-encoded to match the backend {fingerprint:path} routes. The same
-// pattern is used by the alert comments endpoints. The suffix is appended
-// verbatim after the encoded fingerprint.
+// Builds an /alerts path for a fingerprint. Everything is percent-encoded
+// except "/", which stays a real path separator: gateways with path
+// normalization (e.g. Envoy Gateway's default escapedSlashesAction=
+// UnescapeAndRedirect) answer an encoded "%2F" with a redirect that carries
+// no CORS headers and breaks browser fetches, while the backend
+// {fingerprint:path} routes accept plain slashes. An encoded slash already
+// inside the fingerprint is double-encoded ("%252F"), so it never becomes a
+// separator. The suffix is appended verbatim after the fingerprint
+// segments. The same pattern is used by the alert comments endpoints.
 export const buildAlertFingerprintPath = (
   fingerprint: string,
   suffix: string
-): string => `/alerts/${encodeURIComponent(fingerprint)}${suffix}`;
+): string =>
+  `/alerts/${encodeURIComponent(fingerprint).replace(/%2F/gi, "/")}${suffix}`;
 
 export const useAlerts = () => {
   const api = useApi();

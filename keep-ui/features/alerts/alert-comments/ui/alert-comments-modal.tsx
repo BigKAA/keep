@@ -4,6 +4,10 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Button } from "@tremor/react";
 import TimeAgo from "react-timeago";
 import { AlertDto, useAlerts } from "@/entities/alerts/model";
+// Shared with the audit/history/assign endpoints: encodes everything in the
+// fingerprint except slashes, so multi-segment fingerprints travel as plain
+// path segments instead of an encoded "%2F" that gateways redirect away.
+import { buildAlertFingerprintPath } from "@/entities/alerts/model/useAlerts";
 import Modal from "@/components/ui/Modal";
 import { useApi } from "@/shared/lib/hooks/useApi";
 import { useConfig } from "@/utils/hooks/useConfig";
@@ -77,7 +81,10 @@ export const AlertCommentsModal = ({
       return [];
     }
     const data = await api.get<AlertComment[]>(
-      `/alerts/${encodeURIComponent(fingerprint)}/comments?limit=${COMMENTS_PAGE_SIZE}&order=desc`
+      buildAlertFingerprintPath(
+        fingerprint,
+        `/comments?limit=${COMMENTS_PAGE_SIZE}&order=desc`
+      )
     );
     return (data ?? []).slice().reverse();
   }, [api, fingerprint]);
@@ -202,7 +209,10 @@ export const AlertCommentsModal = ({
     setIsLoadingOlder(true);
     try {
       const olderDesc = await api.get<AlertComment[]>(
-        `/alerts/${encodeURIComponent(alert.fingerprint)}/comments?limit=${COMMENTS_PAGE_SIZE}&order=desc&offset=${comments.length}`
+        buildAlertFingerprintPath(
+          alert.fingerprint,
+          `/comments?limit=${COMMENTS_PAGE_SIZE}&order=desc&offset=${comments.length}`
+        )
       );
       setHasOlderComments(olderDesc.length === COMMENTS_PAGE_SIZE);
       setComments((prev) => [...olderDesc.slice().reverse(), ...prev]);
@@ -221,7 +231,10 @@ export const AlertCommentsModal = ({
     setIsSavingEdit(true);
     try {
       const updated = await api.patch<AlertComment>(
-        `/alerts/${encodeURIComponent(alert.fingerprint)}/comments/${comment.id}`,
+        buildAlertFingerprintPath(
+          alert.fingerprint,
+          `/comments/${comment.id}`
+        ),
         { comment: editDraft }
       );
       setComments((prev) => prev.map((c) => (c.id === updated.id ? updated : c)));
@@ -248,7 +261,10 @@ export const AlertCommentsModal = ({
     setIsDeleting(true);
     try {
       await api.delete(
-        `/alerts/${encodeURIComponent(alert.fingerprint)}/comments/${comment.id}`
+        buildAlertFingerprintPath(
+          alert.fingerprint,
+          `/comments/${comment.id}`
+        )
       );
       setComments((prev) => prev.filter((c) => c.id !== comment.id));
       setPendingDeleteId(null);
@@ -271,7 +287,7 @@ export const AlertCommentsModal = ({
     setIsSubmitting(true);
     try {
       const created = await api.post<AlertComment>(
-        `/alerts/${encodeURIComponent(alert.fingerprint)}/comments`,
+        buildAlertFingerprintPath(alert.fingerprint, "/comments"),
         { comment: commentText }
       );
       setCommentText("");

@@ -286,9 +286,11 @@ describe("AlertCommentsModal", () => {
     fireEvent.click(screen.getByTestId("save-comment-edit"));
 
     await waitFor(() => {
-      // The fingerprint is URL-encoded in the request path.
+      // The fingerprint keeps its slashes as plain path segments (only
+      // special characters are encoded), so the request survives
+      // path-normalizing gateways.
       expect(apiMock.patch).toHaveBeenCalledWith(
-        "/alerts/fp%2Fwith%2Fslashes/comments/comment-1",
+        "/alerts/fp/with/slashes/comments/comment-1",
         { comment: "Updated text" }
       );
     });
@@ -362,9 +364,11 @@ describe("AlertCommentsModal", () => {
     fireEvent.click(screen.getByTestId("confirm-delete-comment"));
 
     await waitFor(() => {
-      // The fingerprint is URL-encoded in the request path.
+      // The fingerprint keeps its slashes as plain path segments (only
+      // special characters are encoded), so the request survives
+      // path-normalizing gateways.
       expect(apiMock.delete).toHaveBeenCalledWith(
-        "/alerts/fp%2Fwith%2Fslashes/comments/comment-1"
+        "/alerts/fp/with/slashes/comments/comment-1"
       );
     });
     // The row is removed from the thread.
@@ -425,9 +429,11 @@ describe("AlertCommentsModal", () => {
     fireEvent.click(screen.getByTestId("submit-comment"));
 
     await waitFor(() => {
-      // The fingerprint is URL-encoded in the request path.
+      // The fingerprint keeps its slashes as plain path segments (only
+      // special characters are encoded), so the request survives
+      // path-normalizing gateways.
       expect(apiMock.post).toHaveBeenCalledWith(
-        "/alerts/fp%2Fwith%2Fslashes/comments",
+        "/alerts/fp/with/slashes/comments",
         { comment: "Hello there" }
       );
     });
@@ -465,6 +471,40 @@ describe("AlertCommentsModal", () => {
     );
     expect(alertsMutatorMock).not.toHaveBeenCalled();
     expect(handleCloseMock).not.toHaveBeenCalled();
+  });
+
+  it("builds every comment request path through the shared fingerprint helper", async () => {
+    const apiMock = getApiMock();
+    // The initial page is a full page so "Load older comments" appears.
+    apiMock.get.mockResolvedValue(
+      Array.from({ length: 200 }, (_, i) =>
+        commentFixture({
+          id: `comment-${i}`,
+          created_at: new Date(Date.UTC(2026, 0, 1, 0, 0, 0, i))
+            .toISOString()
+            .slice(0, 19),
+        })
+      )
+    );
+
+    renderModal();
+
+    // A full page shows the pagination button, so the initial fetch is done.
+    await screen.findByTestId("load-older-comments");
+
+    // Initial fetch: slashes stay plain path segments of the
+    // {fingerprint:path} route; the query string is appended after them.
+    expect(apiMock.get).toHaveBeenNthCalledWith(
+      1,
+      "/alerts/fp/with/slashes/comments?limit=200&order=desc"
+    );
+
+    fireEvent.click(screen.getByTestId("load-older-comments"));
+
+    expect(apiMock.get).toHaveBeenNthCalledWith(
+      2,
+      "/alerts/fp/with/slashes/comments?limit=200&order=desc&offset=200"
+    );
   });
 
   it("loads the newest page first and pages older comments in on demand", async () => {

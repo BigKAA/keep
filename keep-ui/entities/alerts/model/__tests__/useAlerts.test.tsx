@@ -64,4 +64,18 @@ describe("useAlertAudit SWR key", () => {
       "/alerts/key-test-query/audit?groups=transitions&limit=500"
     );
   });
+
+  it("requests a multi-segment fingerprint as plain path segments", async () => {
+    // The fingerprint goes out with real slashes: an encoded "%2F" gets
+    // redirected by path-normalizing gateways without CORS headers, while
+    // the backend {fingerprint:path} route accepts plain segments.
+    renderHook(() =>
+      useAlerts().useAlertAudit("tz3/ns/app/svc", {
+        revalidateOnFocus: false,
+      })
+    );
+
+    await waitFor(() => expect(mockApiGet).toHaveBeenCalledTimes(1));
+    expect(mockApiGet).toHaveBeenCalledWith("/alerts/tz3/ns/app/svc/audit");
+  });
 });
