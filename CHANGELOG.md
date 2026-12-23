@@ -3,6 +3,17 @@
 All notable changes to this fork (BigKAA/keep) are documented in this file.
 Upstream changes are documented at https://github.com/keephq/keep/releases.
 
+## [0.55.0-bk-0.6] - 2026-12-23
+
+OIDC/OAuth session fixes from upstream issue #7066 and PR #7067.
+
+### Fixed
+- OAuth sessions: refresh expired sessions reactively with a single retry,
+  coalesce concurrent session refreshes, and avoid sign-out when refresh
+  returns a new token
+- OIDC sessions: schedule token refresh from the actual bearer token expiration
+- SSO sign-in: preserve the original path and query string in the callback URL
+
 ## [0.55.0-bk-0.5] - 2026-12-18
 
 Fork release: fixes for the five findings of the v0.55.0-bk-0.4 release
