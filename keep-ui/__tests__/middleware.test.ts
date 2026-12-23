@@ -77,13 +77,22 @@ describe("middleware auth fail-closed", () => {
 
     expect(response.status).toBe(307);
     expect(response.headers.get("location")).toContain("/signin");
+  });
 
   it("preserves the complete original URL in the sign-in callback", async () => {
     mockSessionValue = null as unknown;
+    const request = new NextRequest(
+      "http://localhost/alerts/feed?preset=foo&view=all",
+      {}
+    );
 
     const response = await middleware(
-      makeRequest("/alerts/feed?preset=foo&view=all")
+      request,
+      {} as Parameters<typeof middleware>[1]
     );
+    if (!response) {
+      throw new Error("Expected middleware to return a redirect response");
+    }
     const location = response.headers.get("location");
 
     expect(location).not.toBeNull();
