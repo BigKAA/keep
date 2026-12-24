@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 
 from fastapi import HTTPException
 from sqlalchemy import case, update
+from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, select
 
 from keep.api.bl.enrichments_bl import EnrichmentsBl
@@ -566,6 +567,23 @@ class AlertmanagerSilencesBl:
         self.session.commit()
         return affected
 
+    def _find_remote_silence(
+        self, provider_id: str, fingerprint: str, silence_id: str
+    ) -> AlertmanagerSilence | None:
+        return self.session.exec(
+            select(AlertmanagerSilence)
+            .where(
+                AlertmanagerSilence.tenant_id == self.tenant_id,
+                AlertmanagerSilence.provider_id == provider_id,
+                AlertmanagerSilence.fingerprint == fingerprint,
+                AlertmanagerSilence.silence_id == silence_id,
+            )
+            .order_by(
+                AlertmanagerSilence.created_at,
+                AlertmanagerSilence.operation_id,
+            )
+        ).first()
+
     def _import_remote_alert_silences(
         self,
         provider_id: str,
@@ -589,30 +607,21 @@ class AlertmanagerSilencesBl:
                 remote = remote_silences.get(silence_id)
                 if not remote:
                     continue
-                silence = self.session.exec(
-                    select(AlertmanagerSilence)
-                    .where(
-                        AlertmanagerSilence.tenant_id == self.tenant_id,
-                        AlertmanagerSilence.provider_id == provider_id,
-                        AlertmanagerSilence.fingerprint == alert.fingerprint,
-                        AlertmanagerSilence.silence_id == silence_id,
-                    )
-                    .order_by(
-                        AlertmanagerSilence.created_at,
-                        AlertmanagerSilence.operation_id,
-                    )
-                ).first()
+                source_fingerprint = (
+                    remote_alert.get("fingerprint")
+                    or alert.event.get("sourceFingerprint")
+                    or alert.fingerprint
+                )
+                silence = self._find_remote_silence(
+                    provider_id, alert.fingerprint, silence_id
+                )
                 is_new = silence is None
                 if is_new:
                     silence = AlertmanagerSilence(
                         tenant_id=self.tenant_id,
                         provider_id=provider_id,
                         fingerprint=alert.fingerprint,
-                        source_fingerprint=(
-                            remote_alert.get("fingerprint")
-                            or alert.event.get("sourceFingerprint")
-                            or alert.fingerprint
-                        ),
+                        source_fingerprint=source_fingerprint,
                         silence_id=silence_id,
                         matchers=[],
                         starts_at=datetime.utcnow(),
@@ -624,13 +633,7 @@ class AlertmanagerSilencesBl:
                 if silence.state == AlertmanagerSilenceState.DELETED.value:
                     continue
                 changed = self._apply_remote_fields(
-                    silence,
-                    remote,
-                    source_fingerprint=(
-                        remote_alert.get("fingerprint")
-                        or alert.event.get("sourceFingerprint")
-                        or alert.fingerprint
-                    ),
+                    silence, remote, source_fingerprint=source_fingerprint
                 )
                 changed = self._apply_remote_state(silence, remote) or changed
                 if (
@@ -642,7 +645,21 @@ class AlertmanagerSilencesBl:
                 if is_new or changed:
                     silence.updated_at = datetime.utcnow()
                     self.session.add(silence)
-                    self.session.flush()
+                    try:
+                        self.session.flush()
+                    except IntegrityError:
+                        self.session.rollback()
+                        silence = self._find_remote_silence(
+                            provider_id, alert.fingerprint, silence_id
+                        )
+                        if silence is None:
+                            continue
+                        self._apply_remote_fields(
+                            silence, remote, source_fingerprint=source_fingerprint
+                        )
+                        self._apply_remote_state(silence, remote)
+                        silence.updated_at = datetime.utcnow()
+                        self.session.add(silence)
                     affected.add(alert.fingerprint)
         self.session.commit()
         return affected

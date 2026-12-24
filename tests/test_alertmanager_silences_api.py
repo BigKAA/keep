@@ -1,5 +1,6 @@
 import importlib.util
 import logging
+import os
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
@@ -12,7 +13,7 @@ import pytest
 import requests
 from freezegun import freeze_time
 from pydantic import ValidationError
-from sqlalchemy import create_engine, inspect
+from sqlalchemy import UniqueConstraint, create_engine, inspect
 from sqlalchemy.orm import Session
 from sqlmodel import Session as SQLModelSession
 
@@ -131,6 +132,33 @@ def test_db_model_uses_soft_provider_reference_and_required_indexes():
         for index in table.indexes
         if index.name in EXPECTED_INDEXES
     } == EXPECTED_INDEXES
+    assert table.c.comment.type.__class__.__name__ == "TEXT"
+    assert {
+        "tenant_id": 36,
+        "provider_id": 255,
+        "fingerprint": 255,
+        "source_fingerprint": 255,
+        "silence_id": 191,
+        "origin": 32,
+        "state": 32,
+    } == {
+        name: table.c[name].type.length
+        for name in (
+            "tenant_id",
+            "provider_id",
+            "fingerprint",
+            "source_fingerprint",
+            "silence_id",
+            "origin",
+            "state",
+        )
+    }
+    assert any(
+        isinstance(constraint, UniqueConstraint)
+        and [column.name for column in constraint.columns]
+        == ["tenant_id", "provider_id", "fingerprint", "silence_id"]
+        for constraint in table.constraints
+    )
 
 
 def test_lifecycle_states_are_stable_strings():
@@ -279,6 +307,11 @@ def test_migration_upgrade_creates_table_and_indexes_and_downgrade_removes_them(
             index["name"]: index["column_names"]
             for index in inspector.get_indexes(TABLE_NAME)
         } == EXPECTED_INDEXES
+        assert any(
+            constraint["column_names"]
+            == ["tenant_id", "provider_id", "fingerprint", "silence_id"]
+            for constraint in inspector.get_unique_constraints(TABLE_NAME)
+        )
         foreign_keys = inspector.get_foreign_keys(TABLE_NAME)
         assert [fk["referred_table"] for fk in foreign_keys] == ["tenant"]
         assert foreign_keys[0]["constrained_columns"] == ["tenant_id"]
@@ -330,6 +363,67 @@ def test_migration_upgrade_supports_persistent_round_trip():
         assert silence.silence_id == "remote-id"
         assert silence.matchers == [{"name": "severity", "value": "critical"}]
         assert silence.delete_requested is True
+
+
+@pytest.mark.skipif(
+    not os.environ.get("ALERTMANAGER_TEST_MYSQL_URL"),
+    reason="Real MySQL test URL is not configured",
+)
+def test_migration_mysql_upgrade_long_comment_round_trip_and_downgrade():
+    migration = _load_migration()
+    silence_model = _silence_model()
+    engine = create_engine(os.environ["ALERTMANAGER_TEST_MYSQL_URL"])
+    now = datetime.utcnow()
+    operation_id = UUID("12345678-1234-5678-1234-567812345678")
+    long_comment = "External maintenance " + "x" * 10000
+
+    try:
+        with engine.begin() as connection:
+            connection.exec_driver_sql(
+                "CREATE TABLE tenant (id VARCHAR(36) NOT NULL PRIMARY KEY)"
+            )
+            connection.exec_driver_sql("INSERT INTO tenant (id) VALUES ('tenant-id')")
+            from alembic.migration import MigrationContext
+            from alembic.operations import Operations
+
+            with Operations.context(MigrationContext.configure(connection)):
+                migration.upgrade()
+
+        with Session(engine) as session:
+            session.add(
+                silence_model(
+                    operation_id=operation_id,
+                    tenant_id="tenant-id",
+                    provider_id="provider-id",
+                    fingerprint="keep-fingerprint",
+                    source_fingerprint="source-fingerprint",
+                    silence_id="remote-id",
+                    matchers=[{"name": "severity", "value": "critical"}],
+                    starts_at=now,
+                    ends_at=now + timedelta(hours=1),
+                    origin="alertmanager",
+                    state="active",
+                    created_by="user@example.com",
+                    comment=f"{long_comment}\nkeep-operation-id: {operation_id}",
+                )
+            )
+            session.commit()
+
+        with Session(engine) as session:
+            persisted = session.get(silence_model, operation_id)
+            assert persisted.comment.startswith(long_comment)
+            assert persisted.comment.endswith(f"keep-operation-id: {operation_id}")
+            assert persisted.tenant_id == "tenant-id"
+
+        with engine.begin() as connection:
+            from alembic.migration import MigrationContext
+            from alembic.operations import Operations
+
+            with Operations.context(MigrationContext.configure(connection)):
+                migration.downgrade()
+            assert TABLE_NAME not in inspect(connection).get_table_names()
+    finally:
+        engine.dispose()
 
 
 API_PATH = "/alerts/{fingerprint}/alertmanager-silence"

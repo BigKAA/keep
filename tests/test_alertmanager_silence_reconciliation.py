@@ -1076,3 +1076,38 @@ def test_expiration_and_reactivation_in_one_run_rebuild_final_status_once(
     db_session.refresh(silence)
     assert silence.state == "active"
     _assert_persisted_alert_status(db_session, "suppressed")
+
+
+def test_concurrent_remote_identity_conflict_reloads_existing_row(
+    db_session, monkeypatch
+):
+    _add_provider(db_session)
+    _add_alert(db_session)
+    provider = _provider(
+        alerts=[_remote_alert(silenced_by=["external-1"])],
+        silences=[_remote_silence("external-1")],
+    )
+    original_flush = db_session.flush
+    conflict_inserted = False
+
+    def insert_competing_row():
+        nonlocal conflict_inserted
+        if not conflict_inserted:
+            conflict_inserted = True
+            with Session(db_session.bind) as competing_session:
+                _add_silence(
+                    competing_session,
+                    silence_id="external-1",
+                    origin="alertmanager",
+                )
+        original_flush()
+
+    monkeypatch.setattr(db_session, "flush", insert_competing_row)
+
+    _run_reconciliation(db_session, monkeypatch, {"provider-1": provider})
+
+    rows = db_session.query(AlertmanagerSilence).all()
+    assert len(rows) == 1
+    assert rows[0].silence_id == "external-1"
+    assert rows[0].state == "active"
+    _assert_persisted_alert_status(db_session, "suppressed")
