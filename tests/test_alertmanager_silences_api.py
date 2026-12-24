@@ -1,5 +1,7 @@
 import importlib.util
 import logging
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -10,6 +12,7 @@ import requests
 from pydantic import ValidationError
 from sqlalchemy import create_engine, inspect
 from sqlalchemy.orm import Session
+from sqlmodel import Session as SQLModelSession
 
 from keep.api.core.dependencies import SINGLE_TENANT_EMAIL, SINGLE_TENANT_UUID
 from keep.api.models.action_type import ActionType
@@ -103,6 +106,7 @@ def test_db_model_persists_operation_and_lifecycle_fields():
     assert silence.origin == "keep"
     assert silence.state == "creating"
     assert silence.delete_requested is False
+    assert silence.local_sync_pending is False
     assert silence.created_by == "user@example.com"
     assert silence.comment == "Planned maintenance"
     assert silence.created_at is not None
@@ -264,6 +268,7 @@ def test_migration_upgrade_creates_table_and_indexes_and_downgrade_removes_them(
             "updated_at",
             "last_error",
             "delete_requested",
+            "local_sync_pending",
         }
         assert columns["silence_id"]["nullable"] is True
         assert columns["delete_requested"]["nullable"] is False
@@ -1211,3 +1216,268 @@ class TestAlertmanagerSilenceAPI:
         assert delete_response.json()["alertStatus"] == "resolved"
         assert _get_enrichment(db_session).enrichments["status"] == "resolved"
         provider.delete_alertmanager_silence.assert_called_once_with("remote-uuid")
+
+    def test_uncertain_create_retry_returns_existing_operation_without_duplicate_post(
+        self, db_session, client, test_app, create_alert, monkeypatch
+    ):
+        fingerprint = _create_source_alert(db_session, create_alert)
+        provider, _ = _mock_provider(monkeypatch)
+        provider.create_alertmanager_silence.side_effect = requests.Timeout()
+
+        first = client.post(
+            API_PATH.format(fingerprint=fingerprint), json=_create_payload()
+        )
+        second = client.post(
+            API_PATH.format(fingerprint=fingerprint), json=_create_payload()
+        )
+
+        assert first.status_code == 502
+        assert second.status_code == 409
+        assert (
+            second.json()["detail"]["operationId"]
+            == first.json()["detail"]["operationId"]
+        )
+        assert second.json()["detail"]["localState"] == "creating"
+        assert provider.create_alertmanager_silence.call_count == 1
+        assert db_session.query(AlertmanagerSilence).count() == 1
+
+    def test_delete_intent_wins_concurrent_create_completion_and_reconciles(
+        self, db_session, create_alert, monkeypatch
+    ):
+        from keep.api.bl.alertmanager_silences_bl import AlertmanagerSilencesBl
+
+        fingerprint = _create_source_alert(db_session, create_alert)
+        provider, _ = _mock_provider(monkeypatch)
+        create_started = threading.Event()
+        finish_create = threading.Event()
+
+        def delayed_create(**kwargs):
+            create_started.set()
+            assert finish_create.wait(timeout=10)
+            return "remote-concurrent-create"
+
+        provider.create_alertmanager_silence.side_effect = delayed_create
+        request = _create_request()(**_create_payload())
+
+        with SQLModelSession(db_session.bind) as create_session:
+            create_bl = AlertmanagerSilencesBl(SINGLE_TENANT_UUID, create_session)
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                create_future = executor.submit(
+                    create_bl.create_silence,
+                    fingerprint,
+                    request,
+                    SINGLE_TENANT_EMAIL,
+                )
+                assert create_started.wait(timeout=10)
+                with SQLModelSession(db_session.bind) as delete_session:
+                    with pytest.raises(Exception) as delete_error:
+                        AlertmanagerSilencesBl(
+                            SINGLE_TENANT_UUID, delete_session
+                        ).delete_silences(fingerprint, SINGLE_TENANT_EMAIL)
+                    assert getattr(delete_error.value, "status_code", None) == 502
+                finish_create.set()
+                create_future.result(timeout=10)
+
+        silence = db_session.query(AlertmanagerSilence).one()
+        assert silence.silence_id == "remote-concurrent-create"
+        assert silence.delete_requested is True
+        provider.get_alertmanager_alerts.return_value = []
+        provider.get_alertmanager_silences.return_value = [
+            {
+                "id": "remote-concurrent-create",
+                "matchers": silence.matchers,
+                "startsAt": datetime.now(timezone.utc).isoformat(),
+                "endsAt": (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(),
+                "createdBy": SINGLE_TENANT_EMAIL,
+                "comment": silence.comment,
+                "status": {"state": "active"},
+            }
+        ]
+        monkeypatch.setattr(
+            "keep.api.bl.alertmanager_silences_bl.get_pusher_client",
+            lambda: MagicMock(),
+        )
+        monkeypatch.setattr(
+            "keep.api.bl.alertmanager_silences_bl.ElasticClient", MagicMock()
+        )
+
+        AlertmanagerSilencesBl.run_reconciliation(
+            logging.getLogger(__name__), session=db_session
+        )
+
+        db_session.refresh(silence)
+        assert silence.state == "deleted"
+        assert provider.create_alertmanager_silence.call_count == 1
+        provider.delete_alertmanager_silence.assert_called_once_with(
+            "remote-concurrent-create"
+        )
+        assert _get_enrichment(db_session).enrichments["status"] == "firing"
+
+    def test_local_create_failure_recovers_on_unchanged_reconciliations(
+        self, db_session, client, test_app, create_alert, monkeypatch
+    ):
+        from keep.api.bl.alertmanager_silences_bl import AlertmanagerSilencesBl
+        from keep.api.bl.enrichments_bl import EnrichmentsBl
+        from keep.api.utils.enrichment_helpers import convert_db_alerts_to_dto_alerts
+
+        fingerprint = _create_source_alert(db_session, create_alert)
+        provider, _ = _mock_provider(monkeypatch)
+        original_enrich = EnrichmentsBl.enrich_entity
+        monkeypatch.setattr(
+            EnrichmentsBl,
+            "enrich_entity",
+            MagicMock(side_effect=RuntimeError("local database unavailable")),
+        )
+
+        response = client.post(
+            API_PATH.format(fingerprint=fingerprint), json=_create_payload()
+        )
+
+        assert response.status_code == 500
+        silence = db_session.query(AlertmanagerSilence).one()
+        assert silence.state == "active"
+        monkeypatch.setattr(EnrichmentsBl, "enrich_entity", original_enrich)
+        duplicate = client.post(
+            API_PATH.format(fingerprint=fingerprint), json=_create_payload()
+        )
+        assert duplicate.status_code == 409
+        assert provider.create_alertmanager_silence.call_count == 1
+
+        provider.get_alertmanager_alerts.return_value = [
+            {
+                "fingerprint": "source-fingerprint",
+                "labels": {
+                    "AlertName": "HighCPU",
+                    "environment": "Production",
+                },
+                "status": {
+                    "state": "suppressed",
+                    "silencedBy": ["remote-uuid"],
+                    "inhibitedBy": [],
+                },
+            }
+        ]
+        provider.get_alertmanager_silences.return_value = [
+            {
+                "id": "remote-uuid",
+                "matchers": silence.matchers,
+                "startsAt": silence.starts_at.replace(tzinfo=timezone.utc).isoformat(),
+                "endsAt": silence.ends_at.replace(tzinfo=timezone.utc).isoformat(),
+                "createdBy": SINGLE_TENANT_EMAIL,
+                "comment": silence.comment,
+                "status": {"state": "active"},
+            }
+        ]
+        pusher = MagicMock()
+        monkeypatch.setattr(
+            "keep.api.bl.alertmanager_silences_bl.get_pusher_client", lambda: pusher
+        )
+        monkeypatch.setattr(
+            "keep.api.bl.alertmanager_silences_bl.ElasticClient", MagicMock()
+        )
+
+        for _ in range(2):
+            AlertmanagerSilencesBl.run_reconciliation(
+                logging.getLogger(__name__), session=db_session
+            )
+
+        db_session.refresh(silence)
+        assert silence.last_error is None
+        assert _get_enrichment(db_session).enrichments["status"] == "suppressed"
+        alert = db_session.query(Alert).filter(Alert.fingerprint == fingerprint).one()
+        dto = convert_db_alerts_to_dto_alerts([alert], session=db_session)[0]
+        assert dto.status == "suppressed"
+        assert provider.create_alertmanager_silence.call_count == 1
+        pusher.trigger.assert_called_once_with(
+            f"private-{SINGLE_TENANT_UUID}",
+            "poll-alerts",
+            {"fingerprints": [fingerprint]},
+        )
+
+    @pytest.mark.parametrize("failure_phase", ["commit", "refresh"])
+    def test_remote_create_success_with_local_persist_failure_is_structured(
+        self,
+        db_session,
+        create_alert,
+        monkeypatch,
+        failure_phase,
+    ):
+        from keep.api.bl.alertmanager_silences_bl import AlertmanagerSilencesBl
+
+        fingerprint = _create_source_alert(db_session, create_alert)
+        provider, _ = _mock_provider(monkeypatch)
+
+        def create_then_fail(**kwargs):
+            monkeypatch.setattr(
+                db_session,
+                failure_phase,
+                MagicMock(side_effect=RuntimeError("local persistence failed")),
+            )
+            return "remote-persist-failure"
+
+        provider.create_alertmanager_silence.side_effect = create_then_fail
+        request = _create_request()(**_create_payload())
+
+        with pytest.raises(Exception) as error:
+            AlertmanagerSilencesBl(SINGLE_TENANT_UUID, db_session).create_silence(
+                fingerprint, request, SINGLE_TENANT_EMAIL
+            )
+
+        assert getattr(error.value, "status_code", None) == 500
+        detail = error.value.detail
+        assert detail["operationId"]
+        assert detail["silenceId"] == "remote-persist-failure"
+        assert detail["remoteState"] == "active"
+        assert detail["retryable"] is True
+        assert detail["synchronizationState"] == "remote_confirmed_local_failed"
+
+    def test_remote_delete_success_with_local_commit_failure_is_structured(
+        self, db_session, create_alert, monkeypatch
+    ):
+        from keep.api.bl.alertmanager_silences_bl import AlertmanagerSilencesBl
+
+        fingerprint = _create_source_alert(db_session, create_alert)
+        silence = _add_silence(db_session)
+        provider, _ = _mock_provider(monkeypatch)
+
+        def delete_then_fail(_silence_id):
+            monkeypatch.setattr(
+                db_session,
+                "commit",
+                MagicMock(side_effect=RuntimeError("local persistence failed")),
+            )
+
+        provider.delete_alertmanager_silence.side_effect = delete_then_fail
+
+        with pytest.raises(Exception) as error:
+            AlertmanagerSilencesBl(SINGLE_TENANT_UUID, db_session).delete_silences(
+                fingerprint, SINGLE_TENANT_EMAIL
+            )
+
+        assert getattr(error.value, "status_code", None) == 500
+        detail = error.value.detail
+        assert detail["operationId"] == str(silence.operation_id)
+        assert detail["silenceId"] == "remote-uuid"
+        assert detail["remoteState"] == "absent"
+        assert detail["retryable"] is True
+        assert detail["synchronizationState"] == "remote_confirmed_local_failed"
+
+    def test_duplicate_delete_pending_reports_pending_remote_state(
+        self, db_session, client, test_app, create_alert, monkeypatch
+    ):
+        fingerprint = _create_source_alert(db_session, create_alert)
+        silence = _add_silence(db_session, state="delete_pending")
+        provider, _ = _mock_provider(monkeypatch)
+
+        response = client.post(
+            API_PATH.format(fingerprint=fingerprint), json=_create_payload()
+        )
+
+        assert response.status_code == 409
+        detail = response.json()["detail"]
+        assert detail["operationId"] == str(silence.operation_id)
+        assert detail["localState"] == "delete_pending"
+        assert detail["remoteState"] == "unknown"
+        assert detail["synchronizationState"] == "deletion_pending"
+        assert detail["retryable"] is True
+        provider.create_alertmanager_silence.assert_not_called()

@@ -22,6 +22,7 @@ class AlertmanagerSilence(SQLModel, table=True):
     origin: str = Field(nullable=False)
     state: str = Field(default=AlertmanagerSilenceState.CREATING.value, nullable=False)
     delete_requested: bool = Field(default=False, nullable=False)
+    local_sync_pending: bool = Field(default=False, nullable=False)
     created_by: str = Field(nullable=False)
     comment: str = Field(nullable=False)
     created_at: datetime = Field(default_factory=datetime.utcnow, nullable=False)

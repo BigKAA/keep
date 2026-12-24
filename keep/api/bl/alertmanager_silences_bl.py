@@ -3,6 +3,7 @@ import logging
 from datetime import datetime, timezone
 
 from fastapi import HTTPException
+from sqlalchemy import case, update
 from sqlmodel import Session, select
 
 from keep.api.bl.enrichments_bl import EnrichmentsBl
@@ -415,12 +416,13 @@ class AlertmanagerSilencesBl:
 
     @staticmethod
     def _apply_remote_state(silence: AlertmanagerSilence, remote: dict) -> bool:
-        if silence.state in (
-            AlertmanagerSilenceState.DELETE_PENDING.value,
-            AlertmanagerSilenceState.DELETED.value,
-        ) or (
-            silence.state == AlertmanagerSilenceState.CREATING.value
-            and silence.delete_requested
+        if (
+            silence.state
+            in (
+                AlertmanagerSilenceState.DELETE_PENDING.value,
+                AlertmanagerSilenceState.DELETED.value,
+            )
+            or silence.delete_requested
         ):
             return False
         state = (
@@ -476,7 +478,11 @@ class AlertmanagerSilencesBl:
             if not (
                 silence.state == AlertmanagerSilenceState.DELETE_PENDING.value
                 or (
-                    silence.state == AlertmanagerSilenceState.CREATING.value
+                    silence.state
+                    in (
+                        AlertmanagerSilenceState.CREATING.value,
+                        AlertmanagerSilenceState.ACTIVE.value,
+                    )
                     and silence.delete_requested
                 )
             ):
@@ -619,6 +625,7 @@ class AlertmanagerSilencesBl:
                 if (
                     silence.state != AlertmanagerSilenceState.DELETE_PENDING.value
                     and not silence.delete_requested
+                    and not silence.local_sync_pending
                 ):
                     silence.last_error = None
                 if is_new or changed:
@@ -655,6 +662,11 @@ class AlertmanagerSilencesBl:
         if not getattr(provider, "alertmanager_configured", False):
             return set()
 
+        affected = {
+            silence.fingerprint
+            for silence in self._provider_silences(provider_row.id)
+            if silence.local_sync_pending
+        }
         remote_alerts = None
         remote_silences = None
         errors = []
@@ -671,7 +683,6 @@ class AlertmanagerSilencesBl:
         except Exception as error:
             errors.append(f"silences snapshot: {self._error_text(error)}")
 
-        affected = set()
         if remote_silences is not None:
             affected.update(
                 self._recover_creating_operations(provider_row.id, remote_silences)
@@ -730,7 +741,41 @@ class AlertmanagerSilencesBl:
             session.commit()
         return affected
 
-    def _sync_reconciled_alert(self, fingerprint: str) -> None:
+    def _mark_local_sync_pending(self, fingerprint: str, error: Exception) -> None:
+        rows = self.session.exec(
+            select(AlertmanagerSilence).where(
+                AlertmanagerSilence.tenant_id == self.tenant_id,
+                AlertmanagerSilence.fingerprint == fingerprint,
+            )
+        ).all()
+        for silence in rows:
+            silence.local_sync_pending = True
+            silence.last_error = self._error_text(error)
+            silence.updated_at = datetime.utcnow()
+            self.session.add(silence)
+        try:
+            self.session.commit()
+        except Exception:
+            self.session.rollback()
+            logger.exception("Failed to persist Alertmanager local sync retry marker")
+
+    def _mark_local_sync_complete(self, fingerprint: str) -> None:
+        rows = self.session.exec(
+            select(AlertmanagerSilence).where(
+                AlertmanagerSilence.tenant_id == self.tenant_id,
+                AlertmanagerSilence.fingerprint == fingerprint,
+                AlertmanagerSilence.local_sync_pending.is_(True),
+            )
+        ).all()
+        for silence in rows:
+            silence.local_sync_pending = False
+            silence.last_error = None
+            silence.updated_at = datetime.utcnow()
+            self.session.add(silence)
+        if rows:
+            self.session.commit()
+
+    def _sync_reconciled_alert(self, fingerprint: str) -> bool:
         try:
             alert = self._get_alert(fingerprint)
             silences = self._known_silences(fingerprint, alert.provider_id)
@@ -750,12 +795,16 @@ class AlertmanagerSilencesBl:
                     else ActionType.ALERTMANAGER_UNSILENCE
                 ),
             )
-        except Exception:
+            self._mark_local_sync_complete(fingerprint)
+            return True
+        except Exception as error:
             self.session.rollback()
             logger.exception(
                 "Failed to rebuild alert after Alertmanager reconciliation",
                 extra={"tenant_id": self.tenant_id, "fingerprint": fingerprint},
             )
+            self._mark_local_sync_pending(fingerprint, error)
+            return False
 
     @staticmethod
     def _notify_reconciled_alert(
@@ -844,6 +893,42 @@ class AlertmanagerSilencesBl:
             if owns_session:
                 session.close()
 
+    def _persist_created_remote_id(
+        self, silence: AlertmanagerSilence, remote_silence_id: str
+    ) -> None:
+        statement = (
+            update(AlertmanagerSilence)
+            .where(AlertmanagerSilence.operation_id == silence.operation_id)
+            .values(
+                silence_id=remote_silence_id,
+                state=case(
+                    (
+                        AlertmanagerSilence.delete_requested.is_(True),
+                        AlertmanagerSilence.state,
+                    ),
+                    else_=AlertmanagerSilenceState.ACTIVE.value,
+                ),
+                local_sync_pending=True,
+                last_error=None,
+                updated_at=datetime.utcnow(),
+            )
+        )
+        try:
+            self.session.execute(statement)
+            self.session.commit()
+            self.session.refresh(silence)
+        except Exception:
+            detail = self._error_detail(
+                "Alertmanager silence was created but local synchronization failed",
+                silence,
+                remote_state="active",
+                retryable=True,
+                synchronization_state="remote_confirmed_local_failed",
+            )
+            detail["silenceId"] = remote_silence_id
+            self.session.rollback()
+            raise HTTPException(status_code=500, detail=detail) from None
+
     def create_silence(
         self,
         fingerprint: str,
@@ -859,6 +944,7 @@ class AlertmanagerSilencesBl:
             fingerprint,
             alert.provider_id,
             (
+                AlertmanagerSilenceState.CREATING.value,
                 AlertmanagerSilenceState.ACTIVE.value,
                 AlertmanagerSilenceState.DELETE_PENDING.value,
             ),
@@ -868,20 +954,39 @@ class AlertmanagerSilencesBl:
             (
                 silence
                 for silence in existing_silences
-                if is_suppressing_silence(
-                    silence.state, now, self._as_utc(silence.ends_at)
-                )
+                if self._as_utc(silence.ends_at) > now
             ),
             None,
         )
         if duplicate:
+            state_metadata = {
+                AlertmanagerSilenceState.CREATING.value: (
+                    "unknown",
+                    "remote_unknown",
+                    True,
+                ),
+                AlertmanagerSilenceState.ACTIVE.value: (
+                    "active",
+                    "already_synchronized",
+                    False,
+                ),
+                AlertmanagerSilenceState.DELETE_PENDING.value: (
+                    "unknown",
+                    "deletion_pending",
+                    True,
+                ),
+            }
+            remote_state, synchronization_state, retryable = state_metadata[
+                duplicate.state
+            ]
             raise HTTPException(
                 status_code=409,
                 detail=self._error_detail(
                     "An active Alertmanager silence already exists for this alert",
                     duplicate,
-                    remote_state="active",
-                    synchronization_state="already_synchronized",
+                    remote_state=remote_state,
+                    retryable=retryable,
+                    synchronization_state=synchronization_state,
                 ),
             )
 
@@ -947,20 +1052,21 @@ class AlertmanagerSilencesBl:
                 ),
             ) from None
 
-        silence.silence_id = str(remote_silence_id)
-        silence.state = AlertmanagerSilenceState.ACTIVE.value
-        silence.last_error = None
-        silence.updated_at = datetime.utcnow()
-        self.session.add(silence)
-        self.session.commit()
-        self.session.refresh(silence)
+        self._persist_created_remote_id(silence, str(remote_silence_id))
 
         try:
             alert_status = self._rebuild_enrichment(
                 alert, user_email, ActionType.ALERTMANAGER_SILENCE
             )
+            silence.local_sync_pending = False
+            silence.last_error = None
+            silence.updated_at = datetime.utcnow()
+            self.session.add(silence)
+            self.session.commit()
+            self.session.refresh(silence)
         except Exception as error:
             self.session.rollback()
+            silence.local_sync_pending = True
             silence.last_error = self._error_text(error)
             silence.updated_at = datetime.utcnow()
             self.session.add(silence)
@@ -1042,7 +1148,18 @@ class AlertmanagerSilencesBl:
                 silence.last_error = None
                 silence.updated_at = datetime.utcnow()
             self.session.add(silence)
-            self.session.commit()
+            try:
+                self.session.commit()
+            except Exception:
+                detail = self._error_detail(
+                    "Alertmanager silence was deleted but local synchronization failed",
+                    silence,
+                    remote_state="absent",
+                    retryable=True,
+                    synchronization_state="remote_confirmed_local_failed",
+                )
+                self.session.rollback()
+                raise HTTPException(status_code=500, detail=detail) from None
 
         try:
             alert_status = self._rebuild_enrichment(
