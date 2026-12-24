@@ -23,7 +23,7 @@ from keep.api.models.alertmanager_silence import (
     AlertmanagerSilenceCreate,
     AlertmanagerSilenceState,
 )
-from keep.api.models.db.alert import Alert
+from keep.api.models.db.alert import Alert, LastAlert
 from keep.api.models.db.alertmanager_silence import AlertmanagerSilence
 from keep.api.models.db.provider import Provider
 from keep.api.utils.alertmanager_silence import (
@@ -41,10 +41,13 @@ logger = logging.getLogger(__name__)
 
 class AlertmanagerSilencesBl:
     ERROR_TEXT_LIMIT = 500
+    RECONCILIATION_PROVIDER_BATCH_SIZE = 10
+    _provider_cursor = 0
 
     def __init__(self, tenant_id: str, session: Session):
         self.tenant_id = tenant_id
         self.session = session
+        self._silence_cache: dict[str, list[AlertmanagerSilence]] = {}
 
     @staticmethod
     def _as_utc(value: datetime) -> datetime:
@@ -169,6 +172,15 @@ class AlertmanagerSilencesBl:
     def _known_silences(
         self, fingerprint: str, provider_id: str, states: tuple[str, ...] | None = None
     ) -> list[AlertmanagerSilence]:
+        if provider_id in self._silence_cache:
+            rows = [
+                silence
+                for silence in self._silence_cache[provider_id]
+                if silence.fingerprint == fingerprint
+            ]
+            if states:
+                rows = [silence for silence in rows if silence.state in states]
+            return rows
         query = (
             select(AlertmanagerSilence)
             .where(
@@ -342,54 +354,64 @@ class AlertmanagerSilencesBl:
         return payload
 
     def _provider_silences(self, provider_id: str) -> list[AlertmanagerSilence]:
+        if provider_id not in self._silence_cache:
+            self._silence_cache[provider_id] = list(
+                self.session.exec(
+                    select(AlertmanagerSilence)
+                    .where(
+                        AlertmanagerSilence.tenant_id == self.tenant_id,
+                        AlertmanagerSilence.provider_id == provider_id,
+                    )
+                    .order_by(
+                        AlertmanagerSilence.created_at,
+                        AlertmanagerSilence.operation_id,
+                    )
+                ).all()
+            )
+        return self._silence_cache[provider_id]
+
+    def _latest_provider_alerts(self, provider_id: str) -> list[Alert]:
         return list(
             self.session.exec(
-                select(AlertmanagerSilence)
+                select(Alert)
+                .join(LastAlert, LastAlert.alert_id == Alert.id)
                 .where(
-                    AlertmanagerSilence.tenant_id == self.tenant_id,
-                    AlertmanagerSilence.provider_id == provider_id,
-                )
-                .order_by(
-                    AlertmanagerSilence.created_at,
-                    AlertmanagerSilence.operation_id,
+                    LastAlert.tenant_id == self.tenant_id,
+                    Alert.provider_id == provider_id,
                 )
             ).all()
         )
 
-    def _latest_provider_alerts(self, provider_id: str) -> list[Alert]:
-        rows = self.session.exec(
-            select(Alert)
-            .where(
-                Alert.tenant_id == self.tenant_id,
-                Alert.provider_id == provider_id,
-            )
-            .order_by(Alert.timestamp.desc())
-        ).all()
-        latest = {}
-        for alert in rows:
-            latest.setdefault(alert.fingerprint, alert)
-        return list(latest.values())
+    @staticmethod
+    def _alert_lookup(local_alerts: list[Alert]) -> tuple[dict, dict, dict]:
+        source_fingerprints = {}
+        keep_fingerprints = {}
+        source_labels = {}
+        for alert in local_alerts:
+            source_fingerprints.setdefault(
+                alert.event.get("sourceFingerprint"), []
+            ).append(alert)
+            keep_fingerprints.setdefault(alert.fingerprint, []).append(alert)
+            labels = alert.event.get("sourceLabels")
+            if isinstance(labels, dict) and labels:
+                source_labels.setdefault(tuple(sorted(labels.items())), []).append(
+                    alert
+                )
+        return source_fingerprints, keep_fingerprints, source_labels
 
     @staticmethod
     def _match_remote_alert(
-        local_alerts: list[Alert], remote_alert: dict
+        lookup: tuple[dict, dict, dict], remote_alert: dict
     ) -> Alert | None:
+        source_fingerprints, keep_fingerprints, source_labels = lookup
         remote_fingerprint = remote_alert.get("fingerprint")
         if isinstance(remote_fingerprint, str) and remote_fingerprint.strip():
-            source_matches = [
-                alert
-                for alert in local_alerts
-                if alert.event.get("sourceFingerprint") == remote_fingerprint
-            ]
+            source_matches = source_fingerprints.get(remote_fingerprint, [])
             if len(source_matches) == 1:
                 return source_matches[0]
             if len(source_matches) > 1:
                 return None
-            keep_matches = [
-                alert
-                for alert in local_alerts
-                if alert.fingerprint == remote_fingerprint
-            ]
+            keep_matches = keep_fingerprints.get(remote_fingerprint, [])
             if len(keep_matches) == 1:
                 return keep_matches[0]
             if len(keep_matches) > 1:
@@ -398,11 +420,7 @@ class AlertmanagerSilencesBl:
         remote_labels = remote_alert.get("labels")
         if not isinstance(remote_labels, dict) or not remote_labels:
             return None
-        label_matches = [
-            alert
-            for alert in local_alerts
-            if alert.event.get("sourceLabels") == remote_labels
-        ]
+        label_matches = source_labels.get(tuple(sorted(remote_labels.items())), [])
         return label_matches[0] if len(label_matches) == 1 else None
 
     @staticmethod
@@ -570,19 +588,15 @@ class AlertmanagerSilencesBl:
     def _find_remote_silence(
         self, provider_id: str, fingerprint: str, silence_id: str
     ) -> AlertmanagerSilence | None:
-        return self.session.exec(
-            select(AlertmanagerSilence)
-            .where(
-                AlertmanagerSilence.tenant_id == self.tenant_id,
-                AlertmanagerSilence.provider_id == provider_id,
-                AlertmanagerSilence.fingerprint == fingerprint,
-                AlertmanagerSilence.silence_id == silence_id,
-            )
-            .order_by(
-                AlertmanagerSilence.created_at,
-                AlertmanagerSilence.operation_id,
-            )
-        ).first()
+        return next(
+            (
+                silence
+                for silence in self._provider_silences(provider_id)
+                if silence.fingerprint == fingerprint
+                and silence.silence_id == silence_id
+            ),
+            None,
+        )
 
     def _import_remote_alert_silences(
         self,
@@ -592,13 +606,18 @@ class AlertmanagerSilencesBl:
         deleted_ids: set[str],
     ) -> set[str]:
         affected = set()
-        local_alerts = self._latest_provider_alerts(provider_id)
+        actionable_alerts = []
         for remote_alert in remote_alerts:
             status = remote_alert.get("status")
             silenced_by = status.get("silencedBy") if isinstance(status, dict) else None
-            if not isinstance(silenced_by, list) or not silenced_by:
-                continue
-            alert = self._match_remote_alert(local_alerts, remote_alert)
+            if isinstance(silenced_by, list) and silenced_by:
+                actionable_alerts.append(remote_alert)
+        if not actionable_alerts:
+            return affected
+        lookup = self._alert_lookup(self._latest_provider_alerts(provider_id))
+        for remote_alert in actionable_alerts:
+            silenced_by = remote_alert["status"]["silencedBy"]
+            alert = self._match_remote_alert(lookup, remote_alert)
             if alert is None:
                 continue
             for silence_id in silenced_by:
@@ -647,13 +666,26 @@ class AlertmanagerSilencesBl:
                     self.session.add(silence)
                     try:
                         self.session.flush()
+                        if is_new:
+                            self._provider_silences(provider_id).append(silence)
                     except IntegrityError:
                         self.session.rollback()
-                        silence = self._find_remote_silence(
-                            provider_id, alert.fingerprint, silence_id
-                        )
-                        if silence is None:
-                            continue
+                        silence = self.session.exec(
+                            select(AlertmanagerSilence).where(
+                                AlertmanagerSilence.tenant_id == self.tenant_id,
+                                AlertmanagerSilence.provider_id == provider_id,
+                                AlertmanagerSilence.fingerprint == alert.fingerprint,
+                                AlertmanagerSilence.silence_id == silence_id,
+                            )
+                        ).one()
+                        cached = self._provider_silences(provider_id)
+                        cached[:] = [
+                            item
+                            for item in cached
+                            if item.fingerprint != alert.fingerprint
+                            or item.silence_id != silence_id
+                        ]
+                        cached.append(silence)
                         self._apply_remote_fields(
                             silence, remote, source_fingerprint=source_fingerprint
                         )
@@ -753,13 +785,12 @@ class AlertmanagerSilencesBl:
                         AlertmanagerSilenceState.ACTIVE.value,
                         AlertmanagerSilenceState.DELETE_PENDING.value,
                     )
-                )
+                ),
+                AlertmanagerSilence.ends_at <= now.replace(tzinfo=None),
             )
         ).all()
         affected = set()
         for silence in rows:
-            if cls._as_utc(silence.ends_at) > now:
-                continue
             silence.state = AlertmanagerSilenceState.EXPIRED.value
             silence.last_error = None
             silence.updated_at = datetime.utcnow()
@@ -836,7 +867,7 @@ class AlertmanagerSilencesBl:
 
     @staticmethod
     def _notify_reconciled_alert(
-        tenant_id: str, fingerprint: str, session: Session
+        tenant_id: str, fingerprint: str, session: Session, notify: bool = True
     ) -> None:
         try:
             alerts = get_alerts_by_fingerprint(tenant_id, fingerprint, limit=1)
@@ -849,6 +880,8 @@ class AlertmanagerSilencesBl:
                 logger.exception(
                     "Failed to push Alertmanager reconciliation to elasticsearch"
                 )
+            if not notify:
+                return
             pusher = get_pusher_client()
             if pusher:
                 try:
@@ -863,6 +896,27 @@ class AlertmanagerSilencesBl:
             logger.exception("Failed to notify about Alertmanager reconciliation")
 
     @classmethod
+    def _notify_reconciled_batch(
+        cls, tenant_id: str, fingerprints: set[str], session: Session
+    ) -> None:
+        for fingerprint in sorted(fingerprints):
+            cls._notify_reconciled_alert(tenant_id, fingerprint, session, notify=False)
+        try:
+            pusher = get_pusher_client()
+            if pusher:
+                pusher.trigger(
+                    f"private-{tenant_id}",
+                    "poll-alerts",
+                    {
+                        "fingerprints": fingerprints_for_poll_payload(
+                            sorted(fingerprints)
+                        )
+                    },
+                )
+        except Exception:
+            logger.exception("Failed to tell client to poll alerts")
+
+    @classmethod
     def run_reconciliation(
         cls, logger: logging.Logger, session: Session | None = None
     ) -> None:
@@ -871,14 +925,26 @@ class AlertmanagerSilencesBl:
         try:
             affected = cls._expire_local_silences(session)
 
-            providers = session.exec(
-                select(Provider).where(Provider.type == "prometheus")
-            ).all()
+            providers = list(
+                session.exec(
+                    select(Provider)
+                    .where(Provider.type == "prometheus")
+                    .order_by(Provider.tenant_id, Provider.id)
+                ).all()
+            )
+            batch_size = cls.RECONCILIATION_PROVIDER_BATCH_SIZE
+            provider_count = len(providers)
+            if provider_count > batch_size:
+                start = cls._provider_cursor % provider_count
+                providers = (providers + providers)[start : start + batch_size]
+                cls._provider_cursor = (start + batch_size) % provider_count
+            clients = {}
             for provider_row in providers:
+                client = clients.setdefault(
+                    provider_row.tenant_id, cls(provider_row.tenant_id, session)
+                )
                 try:
-                    provider_affected = cls(
-                        provider_row.tenant_id, session
-                    )._reconcile_provider(provider_row)
+                    provider_affected = client._reconcile_provider(provider_row)
                 except Exception as error:
                     session.rollback()
                     logger.exception(
@@ -890,7 +956,7 @@ class AlertmanagerSilencesBl:
                         },
                     )
                     try:
-                        cls(provider_row.tenant_id, session)._record_provider_errors(
+                        client._record_provider_errors(
                             provider_row.id, [cls._error_text(error)]
                         )
                     except Exception:
@@ -903,10 +969,14 @@ class AlertmanagerSilencesBl:
                     affected.add((provider_row.tenant_id, fingerprint))
 
             for tenant_id, fingerprint in affected:
-                cls(tenant_id, session)._sync_reconciled_alert(fingerprint)
+                client = clients.get(tenant_id) or cls(tenant_id, session)
+                client._sync_reconciled_alert(fingerprint)
 
+            by_tenant = {}
             for tenant_id, fingerprint in affected:
-                cls._notify_reconciled_alert(tenant_id, fingerprint, session)
+                by_tenant.setdefault(tenant_id, set()).add(fingerprint)
+            for tenant_id, fingerprints in by_tenant.items():
+                cls._notify_reconciled_batch(tenant_id, fingerprints, session)
         except Exception:
             session.rollback()
             logger.exception("Alertmanager reconciliation failed")

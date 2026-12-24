@@ -1,15 +1,19 @@
+import asyncio
 import logging
+import threading
+import time
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import requests
+from sqlalchemy import event
 from sqlmodel import Session
 
 from keep.api.bl.alertmanager_silences_bl import AlertmanagerSilencesBl
 from keep.api.core.dependencies import SINGLE_TENANT_UUID
 from keep.api.models.alert import AlertStatus
-from keep.api.models.db.alert import Alert, AlertEnrichment
+from keep.api.models.db.alert import Alert, AlertEnrichment, LastAlert
 from keep.api.models.db.alertmanager_silence import AlertmanagerSilence
 from keep.api.models.db.provider import Provider
 from keep.api.tasks.process_event_task import process_event
@@ -69,6 +73,22 @@ def _add_alert(
         },
     )
     db_session.add(alert)
+    db_session.flush()
+    last_alert = db_session.get(LastAlert, (TENANT_ID, fingerprint))
+    if last_alert is None:
+        db_session.add(
+            LastAlert(
+                tenant_id=TENANT_ID,
+                fingerprint=fingerprint,
+                alert_id=alert.id,
+                timestamp=alert.timestamp,
+                first_timestamp=alert.timestamp,
+            )
+        )
+    else:
+        last_alert.alert_id = alert.id
+        last_alert.timestamp = alert.timestamp
+        db_session.add(last_alert)
     db_session.commit()
     db_session.refresh(alert)
     return alert
@@ -667,6 +687,7 @@ async def test_redis_watcher_branch_runs_reconciliation(monkeypatch):
     redis = MagicMock()
     redis.set = AsyncMock(return_value=True)
     redis.delete = AsyncMock()
+    redis.eval = AsyncMock(return_value=1)
     monkeypatch.setattr(watcher, "REDIS", True)
     monkeypatch.setattr(watcher.MaintenanceWindowsBl, "recover_strategy", MagicMock())
     monkeypatch.setattr(
@@ -1111,3 +1132,263 @@ def test_concurrent_remote_identity_conflict_reloads_existing_row(
     assert rows[0].silence_id == "external-1"
     assert rows[0].state == "active"
     _assert_persisted_alert_status(db_session, "suppressed")
+
+
+def test_reconciliation_uses_latest_alerts_and_cached_silence_rows(
+    db_session, monkeypatch
+):
+    _add_provider(db_session)
+    _add_alert(db_session)
+    for index in range(75):
+        db_session.add(
+            Alert(
+                tenant_id=TENANT_ID,
+                provider_type="prometheus",
+                provider_id="provider-1",
+                fingerprint="keep-1",
+                alert_hash=None,
+                timestamp=datetime.utcnow() - timedelta(hours=index + 1),
+                event={
+                    "status": "firing",
+                    "sourceFingerprint": f"historical-{index}",
+                    "sourceLabels": {"history": str(index)},
+                },
+            )
+        )
+    db_session.commit()
+    provider = _provider(
+        alerts=[_remote_alert(silenced_by=["external-1"])],
+        silences=[_remote_silence("external-1")],
+    )
+    latest_sizes = []
+    original_latest = AlertmanagerSilencesBl._latest_provider_alerts
+
+    def track_latest(self, provider_id):
+        result = original_latest(self, provider_id)
+        latest_sizes.append(len(result))
+        return result
+
+    monkeypatch.setattr(AlertmanagerSilencesBl, "_latest_provider_alerts", track_latest)
+    silence_selects = 0
+    alert_selects = []
+
+    def count_queries(conn, cursor, statement, parameters, context, executemany):
+        nonlocal silence_selects
+        normalized = " ".join(statement.lower().split())
+        if (
+            "from alertmanagersilence" in normalized
+            and "alertmanagersilence.provider_id =" in normalized
+        ):
+            silence_selects += 1
+        if "from alert " in normalized:
+            alert_selects.append(normalized)
+
+    event.listen(db_session.bind, "before_cursor_execute", count_queries)
+    try:
+        _run_reconciliation(db_session, monkeypatch, {"provider-1": provider})
+    finally:
+        event.remove(db_session.bind, "before_cursor_execute", count_queries)
+
+    assert latest_sizes == [1]
+    assert silence_selects == 1
+    assert any("join lastalert" in query for query in alert_selects)
+
+
+def test_reconciliation_does_not_load_alerts_without_silenced_by(
+    db_session, monkeypatch
+):
+    _add_provider(db_session)
+    _add_alert(db_session)
+    provider = _provider(alerts=[_remote_alert(silenced_by=[])])
+    alert_selects = 0
+
+    def count_alerts(conn, cursor, statement, parameters, context, executemany):
+        nonlocal alert_selects
+        normalized = " ".join(statement.lower().split())
+        if "from alert " in normalized:
+            alert_selects += 1
+
+    event.listen(db_session.bind, "before_cursor_execute", count_alerts)
+    try:
+        _run_reconciliation(db_session, monkeypatch, {"provider-1": provider})
+    finally:
+        event.remove(db_session.bind, "before_cursor_execute", count_alerts)
+
+    assert alert_selects == 0
+
+
+def test_provider_batches_resume_from_next_pending_provider(db_session, monkeypatch):
+    _add_provider(db_session, "provider-1")
+    _add_provider(db_session, "provider-2")
+    _add_alert(db_session, provider_id="provider-1", fingerprint="keep-a")
+    _add_alert(
+        db_session,
+        provider_id="provider-2",
+        fingerprint="keep-b",
+        source_fingerprint="source-b",
+    )
+    first = _provider(
+        alerts=[_remote_alert(silenced_by=["silence-a"])],
+        silences=[_remote_silence("silence-a")],
+    )
+    second = _provider(
+        alerts=[_remote_alert(fingerprint="source-b", silenced_by=["silence-b"])],
+        silences=[_remote_silence("silence-b")],
+    )
+    providers = {"provider-1": first, "provider-2": second}
+    monkeypatch.setattr(
+        AlertmanagerSilencesBl, "RECONCILIATION_PROVIDER_BATCH_SIZE", 1, raising=False
+    )
+    monkeypatch.setattr(AlertmanagerSilencesBl, "_provider_cursor", 0, raising=False)
+
+    _run_reconciliation(db_session, monkeypatch, providers)
+    assert {row.provider_id for row in db_session.query(AlertmanagerSilence).all()} == {
+        "provider-1"
+    }
+
+    _run_reconciliation(db_session, monkeypatch, providers)
+    assert {row.provider_id for row in db_session.query(AlertmanagerSilence).all()} == {
+        "provider-1",
+        "provider-2",
+    }
+
+
+def test_reconciliation_batches_poll_alerts_per_tenant(db_session, monkeypatch):
+    _add_provider(db_session)
+    _add_alert(db_session, fingerprint="keep-a", source_fingerprint="source-a")
+    _add_alert(db_session, fingerprint="keep-b", source_fingerprint="source-b")
+    provider = _provider(
+        alerts=[
+            _remote_alert(fingerprint="source-a", silenced_by=["silence-a"]),
+            _remote_alert(fingerprint="source-b", silenced_by=["silence-b"]),
+        ],
+        silences=[
+            _remote_silence("silence-a"),
+            _remote_silence("silence-b"),
+        ],
+    )
+
+    pusher, _ = _run_reconciliation(db_session, monkeypatch, {"provider-1": provider})
+
+    pusher.trigger.assert_called_once_with(
+        f"private-{TENANT_ID}",
+        "poll-alerts",
+        {"fingerprints": ["keep-a", "keep-b"]},
+    )
+
+
+class _LeaseRedis:
+    def __init__(self, renew=True):
+        self.value = None
+        self.expires_at = None
+        self.renew = renew
+        self.owners = []
+
+    def _current_value(self):
+        if self.expires_at is not None and time.monotonic() >= self.expires_at:
+            self.value = None
+            self.expires_at = None
+        return self.value
+
+    async def set(self, key, value, ex, nx):
+        if nx and self._current_value() is not None:
+            return None
+        self.value = value
+        self.expires_at = time.monotonic() + ex
+        self.owners.append(value)
+        return True
+
+    async def delete(self, key):
+        self.value = None
+        self.expires_at = None
+
+    async def eval(self, script, key_count, key, owner, ttl):
+        if self._current_value() != owner:
+            return 0
+        if "del" in script.lower():
+            await self.delete(key)
+            return 1
+        if self.renew:
+            self.expires_at = time.monotonic() + ttl
+            return 1
+        return 0
+
+
+async def _wait_for_thread_event(event):
+    for _ in range(200):
+        if event.is_set():
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("Watcher work did not start")
+
+
+@pytest.mark.asyncio
+async def test_redis_lease_expiry_cannot_delete_new_owner_lock(monkeypatch):
+    import keep.api.tasks.process_watcher_task as watcher
+
+    redis = _LeaseRedis(renew=False)
+    finish_first = threading.Event()
+    first_started = threading.Event()
+    calls = 0
+
+    def reconcile(logger):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            first_started.set()
+            assert finish_first.wait(timeout=10)
+
+    monkeypatch.setattr(watcher, "REDIS", True)
+    monkeypatch.setattr(watcher, "WATCHER_LOCK_TTL", 1, raising=False)
+    monkeypatch.setattr(watcher, "WATCHER_RENEW_INTERVAL", 0.1, raising=False)
+    monkeypatch.setattr(watcher.MaintenanceWindowsBl, "recover_strategy", MagicMock())
+    monkeypatch.setattr(
+        watcher.DismissalExpiryBl, "check_dismissal_expiry", MagicMock()
+    )
+    monkeypatch.setattr(watcher.AlertmanagerSilencesBl, "run_reconciliation", reconcile)
+
+    first = asyncio.create_task(
+        watcher.async_process_watcher({"redis": redis, "pool": None})
+    )
+    await _wait_for_thread_event(first_started)
+    await asyncio.sleep(1.1)
+    await watcher.async_process_watcher({"redis": redis, "pool": None})
+    assert len(redis.owners) == 2
+    await redis.set("lock:watcher:process", "new-owner", ex=10, nx=True)
+    finish_first.set()
+    await first
+
+    assert redis._current_value() == "new-owner"
+
+
+@pytest.mark.asyncio
+async def test_redis_lease_renews_during_blocked_reconciliation(monkeypatch):
+    import keep.api.tasks.process_watcher_task as watcher
+
+    redis = _LeaseRedis(renew=True)
+    finish = threading.Event()
+    started = threading.Event()
+
+    def reconcile(logger):
+        started.set()
+        assert finish.wait(timeout=10)
+
+    monkeypatch.setattr(watcher, "REDIS", True)
+    monkeypatch.setattr(watcher, "WATCHER_LOCK_TTL", 1, raising=False)
+    monkeypatch.setattr(watcher, "WATCHER_RENEW_INTERVAL", 0.1, raising=False)
+    monkeypatch.setattr(watcher.MaintenanceWindowsBl, "recover_strategy", MagicMock())
+    monkeypatch.setattr(
+        watcher.DismissalExpiryBl, "check_dismissal_expiry", MagicMock()
+    )
+    monkeypatch.setattr(watcher.AlertmanagerSilencesBl, "run_reconciliation", reconcile)
+
+    task = asyncio.create_task(
+        watcher.async_process_watcher({"redis": redis, "pool": None})
+    )
+    await _wait_for_thread_event(started)
+    await asyncio.sleep(1.2)
+
+    assert redis._current_value() == redis.owners[0]
+    finish.set()
+    await task
+    assert redis._current_value() is None
