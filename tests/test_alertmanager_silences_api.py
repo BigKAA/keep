@@ -1867,3 +1867,96 @@ class TestAlertmanagerSilenceAPI:
             AlertmanagerSilencesBl.run_reconciliation(
                 logging.getLogger(__name__), session=session
             )
+
+    def test_delete_enrichment_failure_converges_without_second_remote_delete(
+        self, db_session, client, test_app, create_alert, monkeypatch
+    ):
+        from keep.api.bl.alertmanager_silences_bl import AlertmanagerSilencesBl
+        from keep.api.bl.enrichments_bl import EnrichmentsBl
+        from keep.api.utils.enrichment_helpers import convert_db_alerts_to_dto_alerts
+
+        fingerprint = _create_source_alert(db_session, create_alert)
+        silence = _add_silence(db_session)
+        enrichment = _add_suppression_enrichment(db_session)
+        enrichment.enrichments = {
+            **enrichment.enrichments,
+            "alertmanagerPreviousStatus": "acknowledged",
+        }
+        db_session.add(enrichment)
+        db_session.commit()
+        provider, _ = _mock_provider(monkeypatch)
+        original_enrich = EnrichmentsBl.enrich_entity
+        monkeypatch.setattr(
+            EnrichmentsBl,
+            "enrich_entity",
+            MagicMock(side_effect=RuntimeError("delete enrichment failed")),
+        )
+
+        response = client.delete(API_PATH.format(fingerprint=fingerprint))
+
+        assert response.status_code == 500
+        db_session.refresh(silence)
+        assert silence.state == "deleted"
+        assert silence.local_sync_pending is True
+        monkeypatch.setattr(EnrichmentsBl, "enrich_entity", original_enrich)
+        provider.get_alertmanager_alerts.return_value = []
+        provider.get_alertmanager_silences.return_value = []
+        pusher = MagicMock()
+        monkeypatch.setattr(
+            "keep.api.bl.alertmanager_silences_bl.get_pusher_client", lambda: pusher
+        )
+        monkeypatch.setattr(
+            "keep.api.bl.alertmanager_silences_bl.ElasticClient", MagicMock()
+        )
+
+        for _ in range(2):
+            AlertmanagerSilencesBl.run_reconciliation(
+                logging.getLogger(__name__), session=db_session
+            )
+
+        db_session.refresh(silence)
+        assert silence.local_sync_pending is False
+        assert silence.last_error is None
+        assert _get_enrichment(db_session).enrichments["status"] == "acknowledged"
+        alert = db_session.query(Alert).filter(Alert.fingerprint == fingerprint).one()
+        assert (
+            convert_db_alerts_to_dto_alerts([alert], session=db_session)[0].status
+            == "acknowledged"
+        )
+        provider.delete_alertmanager_silence.assert_called_once_with("remote-uuid")
+        pusher.trigger.assert_called_once_with(
+            f"private-{SINGLE_TENANT_UUID}",
+            "poll-alerts",
+            {"fingerprints": [fingerprint]},
+        )
+
+    def test_remote_delete_and_local_commit_failure_report_unconfirmed_remote(
+        self, db_session, create_alert, monkeypatch
+    ):
+        from keep.api.bl.alertmanager_silences_bl import AlertmanagerSilencesBl
+
+        fingerprint = _create_source_alert(db_session, create_alert)
+        silence = _add_silence(db_session)
+        provider, _ = _mock_provider(monkeypatch)
+
+        def delete_then_fail_commit(_silence_id):
+            monkeypatch.setattr(
+                db_session,
+                "commit",
+                MagicMock(side_effect=RuntimeError("local commit failed")),
+            )
+            raise requests.Timeout("remote delete failed")
+
+        provider.delete_alertmanager_silence.side_effect = delete_then_fail_commit
+
+        with pytest.raises(Exception) as error:
+            AlertmanagerSilencesBl(SINGLE_TENANT_UUID, db_session).delete_silences(
+                fingerprint, SINGLE_TENANT_EMAIL
+            )
+
+        assert getattr(error.value, "status_code", None) == 500
+        detail = error.value.detail
+        assert detail["operationId"] == str(silence.operation_id)
+        assert detail["remoteState"] == "unknown"
+        assert detail["synchronizationState"] == "deletion_not_confirmed"
+        assert detail["retryable"] is True

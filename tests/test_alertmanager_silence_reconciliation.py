@@ -2,20 +2,24 @@ import asyncio
 import logging
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import requests
-from sqlalchemy import event
+from sqlalchemy import create_engine, event
+from sqlmodel import SQLModel
 from sqlmodel import Session
 
 from keep.api.bl.alertmanager_silences_bl import AlertmanagerSilencesBl
 from keep.api.core.dependencies import SINGLE_TENANT_UUID
+from keep.api.models.action_type import ActionType
 from keep.api.models.alert import AlertStatus
 from keep.api.models.db.alert import Alert, AlertEnrichment, LastAlert
 from keep.api.models.db.alertmanager_silence import AlertmanagerSilence
 from keep.api.models.db.provider import Provider
+from keep.api.models.db.tenant import Tenant
 from keep.api.tasks.process_event_task import process_event
 from keep.api.utils.enrichment_helpers import convert_db_alerts_to_dto_alerts
 from keep.providers.providers_factory import ProvidersFactory
@@ -1473,3 +1477,99 @@ def test_creating_recovery_merges_existing_remote_identity(db_session):
     assert (
         db_session.query(AlertmanagerSilence).filter_by(state="creating").count() == 0
     )
+
+
+def test_enrichment_write_race_uses_database_lock_and_preserves_independent_status(
+    tmp_path, monkeypatch
+):
+    engine = create_engine(
+        f"sqlite:///{tmp_path}/enrichment-race.db",
+        connect_args={"check_same_thread": False},
+    )
+    SQLModel.metadata.create_all(engine)
+    monkeypatch.setattr("keep.api.core.db.engine", engine)
+    monkeypatch.setattr("keep.api.core.db_utils.create_db_engine", lambda: engine)
+    with Session(engine) as session:
+        session.add(
+            Tenant(
+                id=TENANT_ID,
+                name="test-tenant",
+                created_by="tests@keephq.dev",
+            )
+        )
+        session.commit()
+        _add_provider(session)
+        _add_alert(session)
+        _add_silence(session)
+        session.add(
+            AlertEnrichment(
+                tenant_id=TENANT_ID,
+                alert_fingerprint="keep-1",
+                enrichments={"status": "acknowledged", "alertmanagerSilences": []},
+            )
+        )
+        session.commit()
+
+    create_read = threading.Event()
+    allow_create_write = threading.Event()
+    delete_started = threading.Event()
+    original_known = AlertmanagerSilencesBl._known_silences
+
+    def pause_after_create_read(self, fingerprint, provider_id, states=None):
+        result = original_known(self, fingerprint, provider_id, states)
+        if threading.current_thread().name == "create-thread":
+            create_read.set()
+            assert allow_create_write.wait(timeout=10)
+        return result
+
+    monkeypatch.setattr(
+        AlertmanagerSilencesBl, "_known_silences", pause_after_create_read
+    )
+
+    with Session(engine) as create_session, Session(engine) as delete_session:
+        create_alert_row = create_session.get(Alert, _add_alert_id(create_session))
+        delete_alert_row = delete_session.get(Alert, create_alert_row.id)
+        create_bl = AlertmanagerSilencesBl(TENANT_ID, create_session)
+        delete_bl = AlertmanagerSilencesBl(TENANT_ID, delete_session)
+        delete_silence = delete_session.query(AlertmanagerSilence).one()
+
+        def create_rebuild():
+            threading.current_thread().name = "create-thread"
+            create_bl._rebuild_enrichment(
+                create_alert_row, "system", ActionType.ALERTMANAGER_SILENCE
+            )
+
+        def delete_rebuild():
+            threading.current_thread().name = "delete-thread"
+            delete_started.set()
+            delete_silence.state = "deleted"
+            delete_silence.updated_at = datetime.utcnow()
+            delete_session.add(delete_silence)
+            delete_session.commit()
+            delete_bl._rebuild_enrichment(
+                delete_alert_row, "system", ActionType.ALERTMANAGER_UNSILENCE
+            )
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            create_future = executor.submit(create_rebuild)
+            if not create_read.wait(timeout=2):
+                create_future.result(timeout=1)
+                raise AssertionError("Create did not reach the state-read barrier")
+            delete_future = executor.submit(delete_rebuild)
+            assert delete_started.wait(timeout=10)
+            time.sleep(0.1)
+            allow_create_write.set()
+            create_future.result(timeout=10)
+            delete_future.result(timeout=10)
+
+    with Session(engine) as session:
+        enrichment = session.query(AlertEnrichment).one()
+        silence = session.query(AlertmanagerSilence).one()
+        assert silence.state == "deleted"
+        assert silence.local_sync_pending is False
+        assert enrichment.enrichments["status"] == "acknowledged"
+    engine.dispose()
+
+
+def _add_alert_id(session):
+    return session.query(Alert).one().id

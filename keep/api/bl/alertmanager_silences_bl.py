@@ -258,9 +258,15 @@ class AlertmanagerSilencesBl:
             return str(previous_status)
         return str(source_status)
 
+    def _lock_alert_for_enrichment(self, alert: Alert) -> None:
+        self.session.execute(
+            update(Alert).where(Alert.id == alert.id).values(timestamp=Alert.timestamp)
+        )
+
     def _rebuild_enrichment(
         self, alert: Alert, user_email: str, action_type: ActionType
     ) -> str:
+        self._lock_alert_for_enrichment(alert)
         silences = self._known_silences(alert.fingerprint, alert.provider_id)
         now = datetime.now(timezone.utc)
         suppressing_silences = [
@@ -1341,6 +1347,7 @@ class AlertmanagerSilencesBl:
                 self.session.add(silence)
                 self.session.commit()
                 continue
+            remote_deleted = False
             try:
                 provider.delete_alertmanager_silence(silence.silence_id)
             except Exception as error:
@@ -1348,6 +1355,7 @@ class AlertmanagerSilencesBl:
                 silence.updated_at = datetime.utcnow()
                 failures.append(silence)
             else:
+                remote_deleted = True
                 silence.state = AlertmanagerSilenceState.DELETED.value
                 silence.last_error = None
                 silence.updated_at = datetime.utcnow()
@@ -1356,11 +1364,19 @@ class AlertmanagerSilencesBl:
                 self.session.commit()
             except Exception:
                 detail = self._error_detail(
-                    "Alertmanager silence was deleted but local synchronization failed",
+                    (
+                        "Alertmanager silence was deleted but local synchronization failed"
+                        if remote_deleted
+                        else "Alertmanager silence deletion and local persistence failed"
+                    ),
                     silence,
-                    remote_state="absent",
+                    remote_state="absent" if remote_deleted else "unknown",
                     retryable=True,
-                    synchronization_state="remote_confirmed_local_failed",
+                    synchronization_state=(
+                        "remote_confirmed_local_failed"
+                        if remote_deleted
+                        else "deletion_not_confirmed"
+                    ),
                 )
                 self.session.rollback()
                 raise HTTPException(status_code=500, detail=detail) from None
@@ -1374,11 +1390,13 @@ class AlertmanagerSilencesBl:
             failed_silence = (
                 failures[0] if failures else (silences[0] if silences else None)
             )
+            for silence in silences:
+                silence.local_sync_pending = True
+                silence.updated_at = datetime.utcnow()
+                self.session.add(silence)
             if failed_silence:
                 failed_silence.last_error = self._error_text(error)
-                failed_silence.updated_at = datetime.utcnow()
-                self.session.add(failed_silence)
-                self.session.commit()
+            self.session.commit()
             raise HTTPException(
                 status_code=500,
                 detail=self._error_detail(
