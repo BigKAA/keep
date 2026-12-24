@@ -83,6 +83,9 @@ import { useGroupExpansion } from "@/utils/hooks/useGroupExpansion";
 import { usePresetColumnState } from "@/entities/presets/model";
 import { isStaticPreset } from "@/entities/presets/model/constants";
 
+// Columns every alerts table has, offered first in the Section by select.
+const BUILT_IN_SECTION_COLUMNS = ["severity", "status", "source"];
+
 const AssigneeLabel = ({ email }: { email: string }) => {
   const user = useUser(email);
   return user?.name || email;
@@ -501,6 +504,28 @@ export function AlertTableServerSide({
   // Check if grouping is active
   const isGroupingActive = grouping.length > 0;
 
+  const sectionByOptions = useMemo(() => {
+    // Label keys with a dot (app.kubernetes.io/name) are left out: the
+    // generated label column reads the key as a nested path, so every alert
+    // would land in one "None" section.
+    const labelKeys = Array.from(
+      new Set(alerts.flatMap((alert) => Object.keys(alert.labels ?? {})))
+    )
+      .filter((key) => !key.includes("."))
+      .sort();
+    const options = [
+      ...BUILT_IN_SECTION_COLUMNS,
+      ...labelKeys.map((key) => `labels.${key}`),
+    ];
+    // A stored column can be absent from the loaded alerts; keep it listed
+    // so the user can change it.
+    const { sectionBy } = alertView;
+    if (sectionBy !== null && !options.includes(sectionBy)) {
+      options.push(sectionBy);
+    }
+    return options;
+  }, [alerts, alertView]);
+
   // Unified functions for column operations that handle both local and backend updates
   const handleColumnOrderChange = useCallback(
     (newOrder: ColumnOrderState) => {
@@ -750,6 +775,16 @@ export function AlertTableServerSide({
             isGroupingActive={isGroupingActive}
             onToggleAllGroups={toggleAll}
             areAllGroupsExpanded={areAllGroupsExpanded}
+            sectionBy={
+              isCardsView
+                ? {
+                    value: alertView.sectionBy,
+                    options: sectionByOptions,
+                    onChange: (sectionBy) =>
+                      setAlertView({ ...alertView, sectionBy }),
+                  }
+                : undefined
+            }
           />
         )}
       </div>
