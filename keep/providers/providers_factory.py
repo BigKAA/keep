@@ -476,6 +476,14 @@ class ProvidersFactory:
         return providers
 
     @staticmethod
+    def redact_alertmanager_details(details: dict, provider_type: str) -> dict:
+        redacted = details.copy()
+        if provider_type == "prometheus" and "authentication" in redacted:
+            redacted["authentication"] = redacted["authentication"].copy()
+            redacted["authentication"].pop("alertmanager_password", None)
+        return redacted
+
+    @staticmethod
     def get_installed_providers(
         tenant_id: str,
         all_providers: list[Provider] | None = None,
@@ -529,10 +537,10 @@ class ProvidersFactory:
                             for key in provider_auth["authentication"]
                             if isinstance(provider_auth["authentication"][key], str)
                         }
+                provider_auth = ProvidersFactory.redact_alertmanager_details(
+                    provider_auth, p.type
+                )
                 if p.type == "prometheus":
-                    provider_auth.get("authentication", {}).pop(
-                        "alertmanager_password", None
-                    )
                     provider_copy.alertmanager_configured = alertmanager_configured
             # Somehow the provider is installed but the secret is missing, probably bug in deletion
             # TODO: solve its root cause

@@ -242,7 +242,9 @@ class ProvidersService:
             return {
                 "type": provider_type,
                 "id": provider_unique_id,
-                "details": config,
+                "details": ProvidersFactory.redact_alertmanager_details(
+                    config, provider_type
+                ),
                 "validatedScopes": validated_scopes,
             }
 
@@ -322,10 +324,9 @@ class ProvidersService:
                 },
             )
 
-        response_config = provider_config.copy()
-        if provider.type == "prometheus":
-            response_config["authentication"] = provider_config["authentication"].copy()
-            response_config["authentication"].pop("alertmanager_password", None)
+        response_config = ProvidersFactory.redact_alertmanager_details(
+            provider_config, provider.type
+        )
         return {
             "details": response_config,
             "validatedScopes": validated_scopes,
