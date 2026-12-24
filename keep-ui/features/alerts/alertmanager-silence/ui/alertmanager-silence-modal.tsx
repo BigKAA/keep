@@ -88,6 +88,7 @@ export function AlertmanagerSilenceModal({
     {}
   );
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const mutationInFlightRef = useRef(false);
   const datePickerRef = useRef<DatePicker>(null);
   const commentRef = useRef<HTMLTextAreaElement>(null);
   const id = useId();
@@ -138,6 +139,7 @@ export function AlertmanagerSilenceModal({
 
   const handleCreate = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+    if (mutationInFlightRef.current) return;
     const endsAt = selectedDateTime;
     const errors: ValidationErrors = {};
     if (!endsAt) {
@@ -161,47 +163,74 @@ export function AlertmanagerSilenceModal({
     }
     if (!endsAt) return;
 
+    mutationInFlightRef.current = true;
     setIsSubmitting(true);
     try {
-      await api.post(silenceUrl, {
-        endsAt: endsAt.toISOString(),
-        comment: comment.trim(),
-      });
+      try {
+        await api.post(silenceUrl, {
+          endsAt: endsAt.toISOString(),
+          comment: comment.trim(),
+        });
+      } catch (error) {
+        const parsedError = getActionError(
+          error,
+          "Failed to create Alertmanager silence."
+        );
+        setActionError(parsedError);
+        showErrorToast(error, parsedError.message);
+        return;
+      }
+
       toast.success("Alertmanager silence created successfully!", {
         position: "top-right",
       });
-      await revalidateAlerts();
-      await loadSilences();
-    } catch (error) {
-      const parsedError = getActionError(
-        error,
-        "Failed to create Alertmanager silence."
-      );
-      setActionError(parsedError);
-      showErrorToast(error, parsedError.message);
+      clearAndClose();
+      try {
+        await revalidateAlerts();
+      } catch {
+        toast.warning(
+          "Alertmanager silence was created, but alerts and presets could not be refreshed. Refresh the page to update the view.",
+          { position: "top-right" }
+        );
+      }
     } finally {
+      mutationInFlightRef.current = false;
       setIsSubmitting(false);
     }
   };
 
   const handleRestore = async () => {
+    if (mutationInFlightRef.current) return;
+    mutationInFlightRef.current = true;
     setIsSubmitting(true);
     setActionError(null);
     try {
-      await api.delete(silenceUrl);
+      try {
+        await api.delete(silenceUrl);
+      } catch (error) {
+        const parsedError = getActionError(
+          error,
+          "Failed to restore Alertmanager silence."
+        );
+        setActionError(parsedError);
+        showErrorToast(error, parsedError.message);
+        return;
+      }
+
       toast.success("Alertmanager silence restored successfully!", {
         position: "top-right",
       });
-      await revalidateAlerts();
-      await loadSilences();
-    } catch (error) {
-      const parsedError = getActionError(
-        error,
-        "Failed to restore Alertmanager silence."
-      );
-      setActionError(parsedError);
-      showErrorToast(error, parsedError.message);
+      clearAndClose();
+      try {
+        await revalidateAlerts();
+      } catch {
+        toast.warning(
+          "Alertmanager silence was restored, but alerts and presets could not be refreshed. Refresh the page to update the view.",
+          { position: "top-right" }
+        );
+      }
     } finally {
+      mutationInFlightRef.current = false;
       setIsSubmitting(false);
     }
   };

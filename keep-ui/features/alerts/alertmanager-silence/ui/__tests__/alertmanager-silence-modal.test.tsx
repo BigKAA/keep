@@ -1,4 +1,11 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
+import { toast } from "react-toastify";
 import { AlertmanagerSilenceModal } from "../alertmanager-silence-modal";
 import { AlertMenu } from "@/features/alerts/alert-menu/ui/alert-menu";
 import { AlertDto, Status } from "@/entities/alerts/model/types";
@@ -212,6 +219,9 @@ describe("AlertmanagerSilenceModal", () => {
     mockApi.delete.mockReset();
     mockAlertsMutator.mockReset().mockResolvedValue(undefined);
     mockRevalidateMultiple.mockReset().mockResolvedValue(undefined);
+    (toast.success as jest.Mock).mockReset();
+    (toast.warning as jest.Mock).mockReset();
+    (toast.error as jest.Mock).mockReset();
     (useApi as jest.Mock).mockReturnValue(mockApi);
     (useRevalidateMultiple as jest.Mock).mockReturnValue(
       mockRevalidateMultiple
@@ -299,7 +309,7 @@ describe("AlertmanagerSilenceModal", () => {
 
   it("posts the exact RFC3339 end time and trimmed comment, then revalidates alerts and presets", async () => {
     mockApi.post.mockResolvedValue(activeSilence);
-    renderModal();
+    const handleClose = renderModal();
     fillValidForm("  Planned maintenance  ");
 
     fireEvent.click(screen.getByRole("button", { name: "Create silence" }));
@@ -315,6 +325,7 @@ describe("AlertmanagerSilenceModal", () => {
     );
     await waitFor(() => expect(mockAlertsMutator).toHaveBeenCalledTimes(1));
     expect(mockRevalidateMultiple).toHaveBeenCalledWith(["/preset"]);
+    await waitFor(() => expect(handleClose).toHaveBeenCalledTimes(1));
   });
 
   it("restores all known silences and revalidates alerts and presets", async () => {
@@ -327,7 +338,7 @@ describe("AlertmanagerSilenceModal", () => {
       status: "deleted",
       alertStatus: "firing",
     });
-    renderModal();
+    const handleClose = renderModal();
 
     fireEvent.click(
       await screen.findByRole("button", {
@@ -342,6 +353,151 @@ describe("AlertmanagerSilenceModal", () => {
     );
     await waitFor(() => expect(mockAlertsMutator).toHaveBeenCalledTimes(1));
     expect(mockRevalidateMultiple).toHaveBeenCalledWith(["/preset"]);
+    await waitFor(() => expect(handleClose).toHaveBeenCalledTimes(1));
+  });
+
+  it("runs only one create request for repeated submits while pending", async () => {
+    let resolveRequest: (value: unknown) => void = () => {};
+    mockApi.post.mockReturnValue(
+      new Promise((resolve) => {
+        resolveRequest = resolve;
+      })
+    );
+    renderModal();
+    fillValidForm();
+    const form = screen
+      .getByRole("button", { name: "Create silence" })
+      .closest("form")!;
+
+    act(() => {
+      fireEvent.submit(form);
+      fireEvent.submit(form);
+      fireEvent.submit(form);
+    });
+
+    expect(mockApi.post).toHaveBeenCalledTimes(1);
+    resolveRequest(activeSilence);
+    await waitFor(() => expect(mockAlertsMutator).toHaveBeenCalledTimes(1));
+  });
+
+  it("runs only one restore request for repeated clicks while pending", async () => {
+    let resolveRequest: (value: unknown) => void = () => {};
+    mockApi.delete.mockReturnValue(
+      new Promise((resolve) => {
+        resolveRequest = resolve;
+      })
+    );
+    renderModal();
+    const restoreButton = await screen.findByRole("button", {
+      name: "Restore Alertmanager silence",
+    });
+
+    act(() => {
+      fireEvent.click(restoreButton);
+      fireEvent.click(restoreButton);
+      fireEvent.click(restoreButton);
+    });
+
+    expect(mockApi.delete).toHaveBeenCalledTimes(1);
+    resolveRequest({ status: "deleted", alertStatus: "firing" });
+    await waitFor(() => expect(mockAlertsMutator).toHaveBeenCalledTimes(1));
+  });
+
+  it("reports create invalidation failure as a refresh warning after success", async () => {
+    mockApi.post.mockResolvedValue(activeSilence);
+    mockAlertsMutator.mockRejectedValue(new Error("SWR failed"));
+    const handleClose = renderModal();
+    fillValidForm();
+
+    fireEvent.click(screen.getByRole("button", { name: "Create silence" }));
+
+    await waitFor(() =>
+      expect(toast.warning).toHaveBeenCalledWith(
+        "Alertmanager silence was created, but alerts and presets could not be refreshed. Refresh the page to update the view.",
+        expect.anything()
+      )
+    );
+    expect(handleClose).toHaveBeenCalledTimes(1);
+    expect(toast.success).toHaveBeenCalledWith(
+      "Alertmanager silence created successfully!",
+      expect.anything()
+    );
+    expect(screen.queryByText("SWR failed")).not.toBeInTheDocument();
+    expect(mockRevalidateMultiple).not.toHaveBeenCalled();
+  });
+
+  it("reports restore invalidation failure as a refresh warning after success", async () => {
+    mockApi.delete.mockResolvedValue({
+      status: "deleted",
+      alertStatus: "firing",
+    });
+    mockAlertsMutator.mockRejectedValue(new Error("SWR failed"));
+    const handleClose = renderModal();
+
+    fireEvent.click(
+      await screen.findByRole("button", {
+        name: "Restore Alertmanager silence",
+      })
+    );
+
+    await waitFor(() =>
+      expect(toast.warning).toHaveBeenCalledWith(
+        "Alertmanager silence was restored, but alerts and presets could not be refreshed. Refresh the page to update the view.",
+        expect.anything()
+      )
+    );
+    expect(handleClose).toHaveBeenCalledTimes(1);
+    expect(toast.success).toHaveBeenCalledWith(
+      "Alertmanager silence restored successfully!",
+      expect.anything()
+    );
+    expect(screen.queryByText("SWR failed")).not.toBeInTheDocument();
+    expect(mockRevalidateMultiple).not.toHaveBeenCalled();
+  });
+
+  it("keeps the modal open and exposes structured restore failure details", async () => {
+    const detail = {
+      message: "Alertmanager silence deletion was not fully confirmed",
+      operationId: "restore-operation-1",
+      silenceId: "restore-silence-1",
+      localState: "delete_pending",
+      remoteState: "unknown",
+      synchronizationState: "partially_deleted",
+      retryable: true,
+    };
+    mockApi.delete.mockRejectedValue(
+      new KeepApiError(
+        "Request failed",
+        "/alerts/fp-1/alertmanager-silence",
+        "Try again",
+        { detail },
+        502
+      )
+    );
+    const handleClose = renderModal();
+
+    fireEvent.click(
+      await screen.findByRole("button", {
+        name: "Restore Alertmanager silence",
+      })
+    );
+
+    expect(await screen.findByText(detail.message)).toBeInTheDocument();
+    expect(
+      screen.getByText("Synchronization state: partially_deleted")
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText("Operation ID: restore-operation-1")
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText("Silence ID: restore-silence-1")
+    ).toBeInTheDocument();
+    expect(screen.getByText("Remote state: unknown")).toBeInTheDocument();
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    expect(handleClose).not.toHaveBeenCalled();
+    expect(mockAlertsMutator).not.toHaveBeenCalled();
+    expect(mockRevalidateMultiple).not.toHaveBeenCalled();
+    expect(toast.success).not.toHaveBeenCalled();
   });
 
   it("keeps the modal open and exposes structured partial synchronization details", async () => {
