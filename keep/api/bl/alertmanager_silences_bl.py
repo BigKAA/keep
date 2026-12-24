@@ -23,7 +23,7 @@ from keep.api.models.alertmanager_silence import (
     AlertmanagerSilenceCreate,
     AlertmanagerSilenceState,
 )
-from keep.api.models.db.alert import Alert, LastAlert
+from keep.api.models.db.alert import Alert, AlertEnrichment, LastAlert
 from keep.api.models.db.alertmanager_silence import AlertmanagerSilence
 from keep.api.models.db.provider import Provider
 from keep.api.utils.alertmanager_silence import (
@@ -174,9 +174,13 @@ class AlertmanagerSilencesBl:
         return source_labels, source_fingerprint
 
     def _known_silences(
-        self, fingerprint: str, provider_id: str, states: tuple[str, ...] | None = None
+        self,
+        fingerprint: str,
+        provider_id: str,
+        states: tuple[str, ...] | None = None,
+        for_update: bool = False,
     ) -> list[AlertmanagerSilence]:
-        if provider_id in self._silence_cache:
+        if provider_id in self._silence_cache and not for_update:
             rows = [
                 silence
                 for silence in self._silence_cache[provider_id]
@@ -196,6 +200,8 @@ class AlertmanagerSilencesBl:
         )
         if states:
             query = query.where(AlertmanagerSilence.state.in_(states))
+        if for_update:
+            query = query.with_for_update()
         return list(self.session.exec(query).all())
 
     def _effective_status(
@@ -263,26 +269,39 @@ class AlertmanagerSilencesBl:
         return str(source_status)
 
     def _lock_alert_for_enrichment(self, alert: Alert) -> None:
-        self.session.execute(
-            update(Alert).where(Alert.id == alert.id).values(timestamp=Alert.timestamp)
-        )
+        if self.session.bind.dialect.name == "sqlite":
+            self.session.execute(
+                update(Alert)
+                .where(Alert.id == alert.id)
+                .values(timestamp=Alert.timestamp)
+            )
+        else:
+            self.session.exec(
+                select(Alert).where(Alert.id == alert.id).with_for_update()
+            ).one()
 
     def _rebuild_enrichment(
         self, alert: Alert, user_email: str, action_type: ActionType
     ) -> str:
+        self.session.commit()
         self._lock_alert_for_enrichment(alert)
-        silences = self._known_silences(alert.fingerprint, alert.provider_id)
+        silences = self._known_silences(
+            alert.fingerprint, alert.provider_id, for_update=True
+        )
         now = datetime.now(timezone.utc)
         suppressing_silences = [
             silence
             for silence in silences
             if is_suppressing_silence(silence.state, now, self._as_utc(silence.ends_at))
         ]
-        existing = get_enrichment_with_session(
-            session=self.session,
-            tenant_id=self.tenant_id,
-            fingerprint=alert.fingerprint,
-        )
+        existing = self.session.exec(
+            select(AlertEnrichment)
+            .where(
+                AlertEnrichment.tenant_id == self.tenant_id,
+                AlertEnrichment.alert_fingerprint == alert.fingerprint,
+            )
+            .with_for_update()
+        ).first()
         existing_enrichments = existing.enrichments if existing else {}
         independent_status = self._independent_alert_status(alert, existing_enrichments)
         silence_payloads = [
@@ -779,15 +798,22 @@ class AlertmanagerSilencesBl:
             silence.last_error = error_text
             silence.updated_at = datetime.utcnow()
             self.session.add(silence)
-        self.session.execute(
-            update(AlertmanagerSilence)
+        expired_ids = self.session.exec(
+            select(AlertmanagerSilence.operation_id)
             .where(
                 AlertmanagerSilence.tenant_id == self.tenant_id,
                 AlertmanagerSilence.provider_id == provider_id,
                 AlertmanagerSilence.state == AlertmanagerSilenceState.EXPIRED.value,
             )
-            .values(last_error=error_text, updated_at=datetime.utcnow())
-        )
+            .order_by(AlertmanagerSilence.operation_id)
+            .limit(self.RECONCILIATION_OPERATION_BATCH_SIZE)
+        ).all()
+        if expired_ids:
+            self.session.execute(
+                update(AlertmanagerSilence)
+                .where(AlertmanagerSilence.operation_id.in_(expired_ids))
+                .values(last_error=error_text, updated_at=datetime.utcnow())
+            )
         self.session.commit()
 
     def _cap_notification_work(self, provider_id: str, affected: set[str]) -> set[str]:
@@ -833,6 +859,7 @@ class AlertmanagerSilencesBl:
         except Exception as error:
             errors.append(f"silences snapshot: {self._error_text(error, provider)}")
 
+        self.session.rollback()
         affected = {
             silence.fingerprint
             for silence in self._provider_silences(provider_row.id)
@@ -872,8 +899,9 @@ class AlertmanagerSilencesBl:
     @classmethod
     def _expire_local_silences(cls, session: Session) -> set[tuple[str, str]]:
         now = datetime.now(timezone.utc)
-        rows = session.exec(
-            select(AlertmanagerSilence).where(
+        query = (
+            select(AlertmanagerSilence)
+            .where(
                 AlertmanagerSilence.state.in_(
                     (
                         AlertmanagerSilenceState.CREATING.value,
@@ -883,7 +911,13 @@ class AlertmanagerSilencesBl:
                 ),
                 AlertmanagerSilence.ends_at <= now.replace(tzinfo=None),
             )
-        ).all()
+            .order_by(
+                AlertmanagerSilence.created_at,
+                AlertmanagerSilence.operation_id,
+            )
+            .limit(cls.RECONCILIATION_NOTIFICATION_BATCH_SIZE)
+        )
+        rows = session.exec(query).all()
         affected = set()
         for silence in rows:
             silence.state = AlertmanagerSilenceState.EXPIRED.value
@@ -891,7 +925,17 @@ class AlertmanagerSilencesBl:
             silence.updated_at = datetime.utcnow()
             session.add(silence)
             affected.add((silence.tenant_id, silence.fingerprint))
-        if affected:
+        next_query = query.where(
+            AlertmanagerSilence.operation_id.notin_(
+                [silence.operation_id for silence in rows]
+            )
+        )
+        next_pending = session.exec(next_query).first()
+        if next_pending:
+            next_pending.local_sync_pending = True
+            next_pending.updated_at = datetime.utcnow()
+            session.add(next_pending)
+        if affected or next_pending:
             session.commit()
         return affected
 
@@ -1012,6 +1056,32 @@ class AlertmanagerSilencesBl:
             logger.exception("Failed to tell client to poll alerts")
 
     @classmethod
+    def _cap_global_work(
+        cls, session: Session, affected: set[tuple[str, str]]
+    ) -> set[tuple[str, str]]:
+        ordered = sorted(affected)
+        budget = cls.RECONCILIATION_NOTIFICATION_BATCH_SIZE
+        if len(ordered) <= budget:
+            return affected
+        start = cls._notification_cursors.get("global", 0) % len(ordered)
+        cls._notification_cursors["global"] = (start + budget) % len(ordered)
+        batch = (ordered + ordered)[start : start + budget]
+        deferred = set(ordered).difference(batch)
+        for tenant_id, fingerprint in deferred:
+            rows = session.exec(
+                select(AlertmanagerSilence).where(
+                    AlertmanagerSilence.tenant_id == tenant_id,
+                    AlertmanagerSilence.fingerprint == fingerprint,
+                )
+            ).all()
+            for silence in rows:
+                silence.local_sync_pending = True
+                silence.updated_at = datetime.utcnow()
+                session.add(silence)
+        session.commit()
+        return set(batch)
+
+    @classmethod
     def run_reconciliation(
         cls, logger: logging.Logger, session: Session | None = None
     ) -> None:
@@ -1063,6 +1133,7 @@ class AlertmanagerSilencesBl:
                 for fingerprint in provider_affected:
                     affected.add((provider_row.tenant_id, fingerprint))
 
+            affected = cls._cap_global_work(session, affected)
             for tenant_id, fingerprint in affected:
                 client = clients.get(tenant_id) or cls(tenant_id, session)
                 client._sync_reconciled_alert(fingerprint)
@@ -1099,8 +1170,11 @@ class AlertmanagerSilencesBl:
         managed.delete_requested = managed.delete_requested or original.delete_requested
         managed.local_sync_pending = True
         if managed.delete_requested:
-            if managed.state != AlertmanagerSilenceState.DELETED.value:
-                managed.state = AlertmanagerSilenceState.CREATING.value
+            managed.state = (
+                AlertmanagerSilenceState.DELETE_PENDING.value
+                if managed.state == AlertmanagerSilenceState.DELETED.value
+                else AlertmanagerSilenceState.CREATING.value
+            )
         else:
             managed.state = (
                 AlertmanagerSilenceState.EXPIRED.value
@@ -1113,6 +1187,14 @@ class AlertmanagerSilencesBl:
         original.local_sync_pending = False
         original.updated_at = datetime.utcnow()
         managed.updated_at = datetime.utcnow()
+        cached = self._silence_cache.get(original.provider_id)
+        if cached is not None:
+            cached[:] = [
+                row
+                for row in cached
+                if row.operation_id not in (original.operation_id, managed.operation_id)
+            ]
+            cached.append(managed)
         self.session.add_all([original, managed])
         self.session.commit()
         self.session.refresh(managed)
@@ -1173,7 +1255,7 @@ class AlertmanagerSilencesBl:
             raise HTTPException(status_code=500, detail=detail) from None
 
     def _find_unexpired_operation(
-        self, fingerprint: str, provider_id: str
+        self, fingerprint: str, provider_id: str, for_update: bool = False
     ) -> AlertmanagerSilence | None:
         silences = self._known_silences(
             fingerprint,
@@ -1183,6 +1265,7 @@ class AlertmanagerSilencesBl:
                 AlertmanagerSilenceState.ACTIVE.value,
                 AlertmanagerSilenceState.DELETE_PENDING.value,
             ),
+            for_update=for_update,
         )
         now = datetime.now(timezone.utc)
         return next(
@@ -1221,14 +1304,24 @@ class AlertmanagerSilencesBl:
         )
 
     def _lock_provider_for_create(self, provider_id: str) -> None:
-        self.session.execute(
-            update(Provider)
-            .where(
-                Provider.tenant_id == self.tenant_id,
-                Provider.id == provider_id,
+        if self.session.bind.dialect.name == "sqlite":
+            self.session.execute(
+                update(Provider)
+                .where(
+                    Provider.tenant_id == self.tenant_id,
+                    Provider.id == provider_id,
+                )
+                .values(installation_time=Provider.installation_time)
             )
-            .values(installation_time=Provider.installation_time)
-        )
+        else:
+            self.session.exec(
+                select(Provider)
+                .where(
+                    Provider.tenant_id == self.tenant_id,
+                    Provider.id == provider_id,
+                )
+                .with_for_update()
+            ).one()
 
     def create_silence(
         self,
@@ -1246,7 +1339,9 @@ class AlertmanagerSilencesBl:
             self._raise_duplicate_operation(duplicate)
 
         self._lock_provider_for_create(alert.provider_id)
-        duplicate = self._find_unexpired_operation(fingerprint, alert.provider_id)
+        duplicate = self._find_unexpired_operation(
+            fingerprint, alert.provider_id, for_update=True
+        )
         if duplicate:
             self._raise_duplicate_operation(duplicate)
 

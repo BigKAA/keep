@@ -1194,7 +1194,7 @@ def test_reconciliation_uses_latest_alerts_and_cached_silence_rows(
         event.remove(db_session.bind, "before_cursor_execute", count_queries)
 
     assert latest_sizes == [1]
-    assert silence_selects == 2
+    assert silence_selects == 3
     assert any("join lastalert" in query for query in alert_selects)
 
 
@@ -1515,8 +1515,12 @@ def test_enrichment_write_race_uses_database_lock_and_preserves_independent_stat
     delete_started = threading.Event()
     original_known = AlertmanagerSilencesBl._known_silences
 
-    def pause_after_create_read(self, fingerprint, provider_id, states=None):
-        result = original_known(self, fingerprint, provider_id, states)
+    def pause_after_create_read(
+        self, fingerprint, provider_id, states=None, for_update=False
+    ):
+        result = original_known(
+            self, fingerprint, provider_id, states, for_update=for_update
+        )
         if threading.current_thread().name == "create-thread":
             create_read.set()
             assert allow_create_write.wait(timeout=10)
@@ -1753,3 +1757,143 @@ def test_successful_import_survives_later_conflict_and_cache_matches_db(
     assert caches[-1] == persisted
     db_session.close()
     engine.dispose()
+
+
+def test_recovery_conflict_replaces_cache_and_rebuilds_managed_row(
+    tmp_path, monkeypatch
+):
+    engine = create_engine(
+        f"sqlite:///{tmp_path}/recovery-cache.db",
+        connect_args={"check_same_thread": False},
+    )
+    SQLModel.metadata.create_all(engine)
+    monkeypatch.setattr("keep.api.core.db.engine", engine)
+    monkeypatch.setattr("keep.api.core.db_utils.create_db_engine", lambda: engine)
+    with Session(engine) as setup_session:
+        setup_session.add(
+            Tenant(id=TENANT_ID, name="test-tenant", created_by="tests@keephq.dev")
+        )
+        setup_session.commit()
+        _add_provider(setup_session)
+        _add_alert(setup_session)
+        original = _add_silence(setup_session, silence_id=None, state="creating")
+        original.comment = f"Maintenance\nkeep-operation-id: {original.operation_id}"
+        setup_session.add(original)
+        setup_session.commit()
+        operation_id = original.operation_id
+
+    db_session = Session(engine)
+    original = db_session.get(AlertmanagerSilence, operation_id)
+    remote = _remote_silence("external-1", comment=original.comment)
+    remote_map = AlertmanagerSilencesBl._remote_silence_snapshot([remote])
+    bl = AlertmanagerSilencesBl(TENANT_ID, db_session)
+    original_commit = db_session.commit
+    conflict_inserted = False
+
+    def inject_commit_conflict():
+        nonlocal conflict_inserted
+        if not conflict_inserted and original.silence_id == "external-1":
+            conflict_inserted = True
+            with Session(engine) as competing_session:
+                _add_silence(
+                    competing_session,
+                    silence_id="external-1",
+                    origin="alertmanager",
+                )
+        original_commit()
+
+    monkeypatch.setattr(db_session, "commit", inject_commit_conflict)
+
+    bl._recover_creating_operations("provider-1", remote_map)
+    cached_ids = {
+        row.silence_id for row in bl._provider_silences("provider-1") if row.silence_id
+    }
+    assert cached_ids == {"external-1"}
+    bl._sync_reconciled_alert("keep-1")
+
+    managed = bl._query_remote_identity("keep-1", "provider-1", "external-1")
+    assert managed.local_sync_pending is False
+    _assert_persisted_alert_status(db_session, "suppressed")
+    db_session.close()
+    engine.dispose()
+
+
+def test_deleted_managed_delete_intent_enters_remote_delete_retry(
+    db_session, monkeypatch
+):
+    _add_provider(db_session)
+    _add_alert(db_session)
+    original = _add_silence(db_session, silence_id=None, state="creating")
+    original.delete_requested = True
+    managed = _add_silence(
+        db_session,
+        silence_id="external-1",
+        state="deleted",
+        origin="alertmanager",
+    )
+    db_session.add_all([original, managed])
+    db_session.commit()
+    bl = AlertmanagerSilencesBl(TENANT_ID, db_session)
+
+    bl._merge_remote_identity_conflict(original, managed)
+    provider = _provider(
+        alerts=[_remote_alert(silenced_by=["external-1"])],
+        silences=[_remote_silence("external-1")],
+    )
+
+    _run_reconciliation(db_session, monkeypatch, {"provider-1": provider})
+
+    db_session.refresh(managed)
+    assert managed.state == "deleted"
+    provider.delete_alertmanager_silence.assert_called_once_with("external-1")
+
+
+def test_global_expiration_budget_rotates_and_persists_deferred_work(
+    db_session, monkeypatch
+):
+    _add_provider(db_session)
+    silences = []
+    for index in range(3):
+        fingerprint = f"keep-{index}"
+        _add_alert(
+            db_session, fingerprint=fingerprint, source_fingerprint=f"source-{index}"
+        )
+        silences.append(
+            _add_silence(
+                db_session,
+                fingerprint=fingerprint,
+                source_fingerprint=f"source-{index}",
+                silence_id=f"expired-{index}",
+                ends_at=datetime.utcnow() - timedelta(seconds=1),
+            )
+        )
+    provider = _provider()
+    provider.get_alertmanager_silences.side_effect = requests.Timeout("outage")
+    monkeypatch.setattr(
+        AlertmanagerSilencesBl,
+        "RECONCILIATION_NOTIFICATION_BATCH_SIZE",
+        2,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        AlertmanagerSilencesBl, "_notification_cursors", {}, raising=False
+    )
+
+    pusher, _ = _run_reconciliation(db_session, monkeypatch, {"provider-1": provider})
+
+    assert sum(row.state == "expired" for row in silences) == 2
+    assert sum(row.state == "active" for row in silences) == 1, [
+        (row.state, row.local_sync_pending) for row in silences
+    ]
+    assert any(row.local_sync_pending for row in silences), [
+        (row.state, row.local_sync_pending) for row in silences
+    ]
+    assert len(pusher.trigger.call_args.args[2]["fingerprints"]) <= 2
+
+    for _ in range(2):
+        _run_reconciliation(db_session, monkeypatch, {"provider-1": provider})
+
+    assert all(row.state == "expired" for row in silences)
+    assert all(not row.local_sync_pending for row in silences)
+    for silence in silences:
+        _assert_persisted_alert_status(db_session, "firing", silence.fingerprint)

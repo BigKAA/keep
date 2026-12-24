@@ -1728,8 +1728,12 @@ class TestAlertmanagerSilenceAPI:
         remote_calls = 0
         remote_lock = threading.Lock()
 
-        def synchronize_first_read(self, fingerprint, provider_id, states=None):
-            result = original_known(self, fingerprint, provider_id, states)
+        def synchronize_first_read(
+            self, fingerprint, provider_id, states=None, for_update=False
+        ):
+            result = original_known(
+                self, fingerprint, provider_id, states, for_update=for_update
+            )
             if id(self.session) not in read_sessions:
                 read_sessions.add(id(self.session))
                 first_read_barrier.wait(timeout=10)
