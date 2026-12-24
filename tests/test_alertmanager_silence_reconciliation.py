@@ -872,3 +872,139 @@ def test_process_preserves_manual_status_without_suppressing_silence(
     processed = _process_incoming_alert(fingerprint, "firing")
 
     assert processed[0].status == _expected_manual_status(enriched_status, silence_kind)
+
+
+def _assert_persisted_alert_status(db_session, expected_status, fingerprint="keep-1"):
+    enrichment = _get_enrichment(db_session, fingerprint).enrichments
+    assert enrichment["status"] == expected_status
+    alert = (
+        db_session.query(Alert)
+        .filter(Alert.fingerprint == fingerprint)
+        .order_by(Alert.timestamp.desc())
+        .first()
+    )
+    dto = convert_db_alerts_to_dto_alerts([alert], session=db_session)[0]
+    assert dto.status == expected_status
+
+
+@pytest.mark.parametrize("independent_status", ["resolved", "acknowledged", "firing"])
+def test_import_active_repeated_and_expired_lifecycle_preserves_independent_status(
+    db_session, monkeypatch, independent_status
+):
+    _add_provider(db_session)
+    _add_alert(db_session)
+    _set_silence_enrichment(db_session, silences=[], status=independent_status)
+    provider = _provider(
+        alerts=[_remote_alert(silenced_by=["external-1"])],
+        silences=[_remote_silence("external-1")],
+    )
+
+    _run_reconciliation(db_session, monkeypatch, {"provider-1": provider})
+
+    active_status = (
+        independent_status if independent_status == "resolved" else "suppressed"
+    )
+    _assert_persisted_alert_status(db_session, active_status)
+
+    provider.get_alertmanager_silences.return_value = [
+        _remote_silence(
+            "external-1",
+            ends_at=datetime.now(timezone.utc) + timedelta(hours=2),
+        )
+    ]
+    _run_reconciliation(db_session, monkeypatch, {"provider-1": provider})
+
+    _assert_persisted_alert_status(db_session, active_status)
+
+    provider.get_alertmanager_silences.return_value = [
+        _remote_silence(
+            "external-1",
+            ends_at=datetime.now(timezone.utc) - timedelta(seconds=1),
+        )
+    ]
+    _run_reconciliation(db_session, monkeypatch, {"provider-1": provider})
+
+    _assert_persisted_alert_status(db_session, independent_status)
+
+
+def test_resolved_source_event_during_active_silence_never_restores_older_firing(
+    db_session, monkeypatch
+):
+    _add_provider(db_session)
+    _add_alert(db_session)
+    provider = _provider(
+        alerts=[_remote_alert(silenced_by=["external-1"])],
+        silences=[_remote_silence("external-1")],
+    )
+    monkeypatch.setattr(
+        "keep.api.tasks.process_event_task.get_pusher_client", lambda: MagicMock()
+    )
+    _run_reconciliation(db_session, monkeypatch, {"provider-1": provider})
+    _assert_persisted_alert_status(db_session, "suppressed")
+
+    processed = process_event(
+        ctx={},
+        tenant_id=TENANT_ID,
+        provider_type=None,
+        provider_id="provider-1",
+        fingerprint="keep-1",
+        api_key_name="test",
+        trace_id="test",
+        event={
+            "id": "keep-1",
+            "name": "keep-1",
+            "status": "resolved",
+            "severity": "critical",
+            "lastReceived": datetime.now(timezone.utc).isoformat(),
+            "source": ["prometheus"],
+            "sourceLabels": SOURCE_LABELS,
+            "sourceFingerprint": "source-1",
+            "fingerprint": "keep-1",
+        },
+        notify_client=True,
+    )
+    assert processed[0].status == "resolved"
+
+    provider.get_alertmanager_silences.return_value = [
+        _remote_silence(
+            "external-1",
+            ends_at=datetime.now(timezone.utc) + timedelta(hours=2),
+        )
+    ]
+    _run_reconciliation(db_session, monkeypatch, {"provider-1": provider})
+    _assert_persisted_alert_status(db_session, "resolved")
+
+    provider.get_alertmanager_silences.return_value = [
+        _remote_silence(
+            "external-1",
+            ends_at=datetime.now(timezone.utc) - timedelta(seconds=1),
+        )
+    ]
+    _run_reconciliation(db_session, monkeypatch, {"provider-1": provider})
+    _assert_persisted_alert_status(db_session, "resolved")
+
+
+def test_recovered_creating_delete_error_survives_stale_import(db_session, monkeypatch):
+    _add_provider(db_session)
+    _add_alert(db_session)
+    silence = _add_silence(db_session, silence_id=None, state="creating")
+    silence.delete_requested = True
+    silence.comment = f"Maintenance\nkeep-operation-id: {silence.operation_id}"
+    db_session.add(silence)
+    db_session.commit()
+    provider = _provider(
+        alerts=[_remote_alert(silenced_by=["created-remotely"])],
+        silences=[_remote_silence("created-remotely", comment=silence.comment)],
+    )
+    provider.delete_alertmanager_silence.side_effect = requests.Timeout(
+        "delete failed " + "x" * 1000
+    )
+
+    _run_reconciliation(db_session, monkeypatch, {"provider-1": provider})
+
+    db_session.refresh(silence)
+    assert silence.state == "creating"
+    assert silence.delete_requested is True
+    assert silence.last_error.startswith("delete failed")
+    assert len(silence.last_error) <= AlertmanagerSilencesBl.ERROR_TEXT_LIMIT
+    _assert_persisted_alert_status(db_session, "firing")

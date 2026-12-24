@@ -7,10 +7,15 @@ from sqlmodel import Session, select
 
 from keep.api.bl.enrichments_bl import EnrichmentsBl
 from keep.api.consts import fingerprints_for_poll_payload
-from keep.api.core.db import get_alerts_by_fingerprint, get_session_sync
+from keep.api.core.db import (
+    get_alerts_by_fingerprint,
+    get_enrichment_with_session,
+    get_session_sync,
+)
 from keep.api.core.dependencies import get_pusher_client
 from keep.api.core.elastic import ElasticClient
 from keep.api.models.action_type import ActionType
+from keep.api.models.alert import AlertStatus
 from keep.api.models.alertmanager_silence import (
     AlertmanagerSilenceCreate,
     AlertmanagerSilenceState,
@@ -22,7 +27,10 @@ from keep.api.utils.alertmanager_silence import (
     effective_alert_status,
     is_suppressing_silence,
 )
-from keep.api.utils.enrichment_helpers import convert_db_alerts_to_dto_alerts
+from keep.api.utils.enrichment_helpers import (
+    convert_db_alerts_to_dto_alerts,
+    effective_alertmanager_status,
+)
 from keep.providers.providers_factory import ProvidersFactory
 
 logger = logging.getLogger(__name__)
@@ -202,6 +210,29 @@ class AlertmanagerSilencesBl:
             "endsAt": self._format_timestamp(silence.ends_at),
         }
 
+    @staticmethod
+    def _independent_alert_status(alert: Alert, enrichments: dict) -> str:
+        source_status = alert.event.get("status", AlertStatus.FIRING.value)
+        source_status = getattr(source_status, "value", source_status)
+        if source_status == AlertStatus.RESOLVED.value:
+            return AlertStatus.RESOLVED.value
+
+        enriched_status = enrichments.get("status")
+        enriched_status = getattr(enriched_status, "value", enriched_status)
+        if enriched_status and enriched_status != AlertStatus.SUPPRESSED.value:
+            return str(enriched_status)
+
+        if source_status not in (
+            AlertStatus.FIRING.value,
+            AlertStatus.SUPPRESSED.value,
+        ):
+            return str(source_status)
+
+        previous_status = enrichments.get("alertmanagerPreviousStatus")
+        if previous_status:
+            return str(previous_status)
+        return str(source_status)
+
     def _rebuild_enrichment(
         self, alert: Alert, user_email: str, action_type: ActionType
     ) -> str:
@@ -212,20 +243,46 @@ class AlertmanagerSilencesBl:
             for silence in silences
             if is_suppressing_silence(silence.state, now, self._as_utc(silence.ends_at))
         ]
-        alert_status = self._effective_status(alert, suppressing_silences)
+        existing = get_enrichment_with_session(
+            session=self.session,
+            tenant_id=self.tenant_id,
+            fingerprint=alert.fingerprint,
+        )
+        existing_enrichments = existing.enrichments if existing else {}
+        independent_status = self._independent_alert_status(alert, existing_enrichments)
+        silence_payloads = [
+            self._enrichment_silence_payload(silence)
+            for silence in suppressing_silences
+        ]
+        alert_status = effective_alertmanager_status(
+            alert.event.get("status", AlertStatus.FIRING.value),
+            {
+                "status": independent_status,
+                "alertmanagerSilences": silence_payloads,
+            },
+        )
+        if (
+            not suppressing_silences
+            and existing
+            and "alertmanagerPreviousStatus" in existing.enrichments
+        ):
+            cleaned_enrichments = existing.enrichments.copy()
+            cleaned_enrichments.pop("alertmanagerPreviousStatus")
+            existing.enrichments = cleaned_enrichments
+            self.session.add(existing)
+        enrichment_fields = {
+            "status": alert_status,
+            "alertmanagerSilences": silence_payloads,
+        }
+        if suppressing_silences:
+            enrichment_fields["alertmanagerPreviousStatus"] = independent_status
         action = (
             "created" if action_type == ActionType.ALERTMANAGER_SILENCE else "deleted"
         )
         enrichment = EnrichmentsBl(self.tenant_id, db=self.session)
         enrichment.enrich_entity(
             fingerprint=alert.fingerprint,
-            enrichments={
-                "status": alert_status,
-                "alertmanagerSilences": [
-                    self._enrichment_silence_payload(silence)
-                    for silence in suppressing_silences
-                ],
-            },
+            enrichments=enrichment_fields,
             action_type=action_type,
             action_callee=user_email,
             action_description=f"Alertmanager silence {action} by {user_email}",
@@ -559,7 +616,10 @@ class AlertmanagerSilencesBl:
                     ),
                 )
                 changed = self._apply_remote_state(silence, remote) or changed
-                if silence.state != AlertmanagerSilenceState.DELETE_PENDING.value:
+                if (
+                    silence.state != AlertmanagerSilenceState.DELETE_PENDING.value
+                    and not silence.delete_requested
+                ):
                     silence.last_error = None
                 if is_new or changed:
                     silence.updated_at = datetime.utcnow()

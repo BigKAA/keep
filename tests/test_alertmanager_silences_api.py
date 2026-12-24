@@ -893,6 +893,101 @@ class TestAlertmanagerSilenceAPI:
             "alertmanagerSilences": [],
         }
 
+    def test_create_repeated_reconciliation_and_delete_restore_acknowledged(
+        self, db_session, client, test_app, create_alert, monkeypatch
+    ):
+        from keep.api.bl.alertmanager_silences_bl import AlertmanagerSilencesBl
+        from keep.api.utils.enrichment_helpers import convert_db_alerts_to_dto_alerts
+
+        fingerprint = _create_source_alert(db_session, create_alert)
+        db_session.add(
+            AlertEnrichment(
+                tenant_id=SINGLE_TENANT_UUID,
+                alert_fingerprint=fingerprint,
+                enrichments={
+                    "status": "acknowledged",
+                    "alertmanagerSilences": [],
+                },
+            )
+        )
+        db_session.commit()
+        provider, _ = _mock_provider(monkeypatch)
+
+        response = client.post(
+            API_PATH.format(fingerprint=fingerprint), json=_create_payload()
+        )
+
+        assert response.status_code == 201
+        assert response.json()["alertStatus"] == "suppressed"
+        silence = db_session.query(AlertmanagerSilence).one()
+        monkeypatch.setattr(
+            "keep.api.bl.alertmanager_silences_bl.get_pusher_client",
+            lambda: MagicMock(),
+        )
+        monkeypatch.setattr(
+            "keep.api.bl.alertmanager_silences_bl.ElasticClient", MagicMock()
+        )
+
+        def set_active_snapshot(ends_at):
+            provider.get_alertmanager_alerts.return_value = [
+                {
+                    "fingerprint": "source-fingerprint",
+                    "labels": {
+                        "AlertName": "HighCPU",
+                        "environment": "Production",
+                    },
+                    "status": {
+                        "state": "suppressed",
+                        "silencedBy": ["remote-uuid"],
+                        "inhibitedBy": [],
+                    },
+                }
+            ]
+            provider.get_alertmanager_silences.return_value = [
+                {
+                    "id": "remote-uuid",
+                    "matchers": silence.matchers,
+                    "startsAt": silence.starts_at.replace(
+                        tzinfo=timezone.utc
+                    ).isoformat(),
+                    "endsAt": ends_at.isoformat(),
+                    "createdBy": SINGLE_TENANT_EMAIL,
+                    "comment": silence.comment,
+                    "status": {"state": "active"},
+                }
+            ]
+
+        def assert_persisted_status(expected):
+            assert _get_enrichment(db_session).enrichments["status"] == expected
+            alert = (
+                db_session.query(Alert).filter(Alert.fingerprint == fingerprint).one()
+            )
+            dto = convert_db_alerts_to_dto_alerts([alert], session=db_session)[0]
+            assert dto.status == expected
+
+        remote_base = silence.ends_at.replace(tzinfo=timezone.utc)
+        set_active_snapshot(remote_base + timedelta(minutes=5))
+        AlertmanagerSilencesBl.run_reconciliation(
+            logging.getLogger(__name__), session=db_session
+        )
+        assert_persisted_status("suppressed")
+
+        set_active_snapshot(remote_base + timedelta(minutes=10))
+        AlertmanagerSilencesBl.run_reconciliation(
+            logging.getLogger(__name__), session=db_session
+        )
+        assert_persisted_status("suppressed")
+
+        provider.get_alertmanager_alerts.return_value = []
+        provider.get_alertmanager_silences.return_value = []
+        AlertmanagerSilencesBl.run_reconciliation(
+            logging.getLogger(__name__), session=db_session
+        )
+
+        db_session.refresh(silence)
+        assert silence.state == "deleted"
+        assert_persisted_status("acknowledged")
+
     def test_remote_create_success_with_local_failure_is_explicitly_retryable(
         self, db_session, client, test_app, create_alert, monkeypatch
     ):
