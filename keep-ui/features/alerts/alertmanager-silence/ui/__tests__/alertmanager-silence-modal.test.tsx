@@ -1,0 +1,397 @@
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { AlertmanagerSilenceModal } from "../alertmanager-silence-modal";
+import { AlertMenu } from "@/features/alerts/alert-menu/ui/alert-menu";
+import { AlertDto, Status } from "@/entities/alerts/model/types";
+import { KeepApiError } from "@/shared/api";
+import { useApi } from "@/shared/lib/hooks/useApi";
+import { useProviders } from "@/utils/hooks/useProviders";
+import { useRevalidateMultiple } from "@/shared/lib/state-utils";
+
+const mockAlertsMutator = jest.fn();
+const mockRevalidateMultiple = jest.fn();
+const mockApi = {
+  get: jest.fn(),
+  post: jest.fn(),
+  delete: jest.fn(),
+  isReady: jest.fn(() => true),
+};
+
+jest.mock("@/shared/lib/hooks/useApi", () => ({
+  useApi: jest.fn(),
+}));
+
+jest.mock("@/entities/alerts/model", () => ({
+  useAlertRowStyle: jest.fn(() => ["default"]),
+}));
+
+jest.mock("@/entities/alerts/model/useAlerts", () => ({
+  useAlerts: jest.fn(() => ({ alertsMutator: mockAlertsMutator })),
+}));
+
+jest.mock("@/shared/lib/state-utils", () => ({
+  useRevalidateMultiple: jest.fn(),
+}));
+
+jest.mock("@/utils/hooks/useProviders", () => ({
+  useProviders: jest.fn(),
+}));
+
+jest.mock("@/utils/hooks/useLocalStorage", () => ({
+  useLocalStorage: jest.fn((_key: string, initialValue: unknown) => [
+    initialValue,
+    jest.fn(),
+  ]),
+}));
+
+jest.mock("@/utils/hooks/useExpandedRows", () => ({
+  useExpandedRows: jest.fn(() => ({
+    isRowExpanded: jest.fn(() => false),
+    toggleRowExpanded: jest.fn(),
+  })),
+}));
+
+jest.mock("react-toastify", () => ({
+  toast: Object.assign(jest.fn(), {
+    success: jest.fn(),
+    error: jest.fn(),
+    warning: jest.fn(),
+  }),
+}));
+
+const alert: AlertDto = {
+  id: "alert-1",
+  event_id: "event-1",
+  name: "High latency",
+  status: Status.Firing,
+  lastReceived: new Date("2026-12-24T10:00:00.000Z"),
+  environment: "production",
+  source: ["prometheus"],
+  pushed: true,
+  fingerprint: "fp-1",
+  deleted: false,
+  dismissed: false,
+  ticket_url: "",
+  providerId: "prometheus-main",
+  enriched_fields: [],
+};
+
+const emptySilences = {
+  providerId: "prometheus-main",
+  providerType: "prometheus",
+  alertmanagerConfigured: true,
+  alertStatus: "firing",
+  silences: [],
+};
+
+const activeSilence = {
+  operationId: "operation-1",
+  silenceId: "silence-1",
+  fingerprint: "fp-1",
+  providerId: "prometheus-main",
+  startsAt: "2026-12-24T10:00:00Z",
+  endsAt: "2026-12-25T10:00:00Z",
+  status: "active",
+  alertStatus: "suppressed",
+};
+
+function installedProvider(overrides: Record<string, unknown> = {}) {
+  return {
+    id: "prometheus-main",
+    type: "prometheus",
+    details: {
+      authentication: {
+        alertmanager_url: "https://alertmanager.example.com",
+      },
+    },
+    ...overrides,
+  };
+}
+
+function renderModal() {
+  const handleClose = jest.fn();
+  render(
+    <AlertmanagerSilenceModal
+      alert={alert}
+      isOpen={true}
+      handleClose={handleClose}
+    />
+  );
+  return handleClose;
+}
+
+function fillValidForm(comment = "Planned maintenance") {
+  fireEvent.change(screen.getByLabelText("Ends at"), {
+    target: { value: "January 1, 2099 12:00:00 AM" },
+  });
+  fireEvent.change(screen.getByLabelText("Comment"), {
+    target: { value: comment },
+  });
+}
+
+describe("Alertmanager silence menu visibility", () => {
+  function renderMenu(provider: Record<string, unknown>) {
+    (useProviders as jest.Mock).mockReturnValue({
+      data: { installed_providers: [provider] },
+    });
+    render(<AlertMenu alert={alert} presetName="feed" isInSidebar={true} />);
+  }
+
+  it("shows create and restore actions for the exact configured Prometheus provider", () => {
+    renderMenu(installedProvider());
+
+    expect(screen.getByText("Silence in Alertmanager")).toBeInTheDocument();
+    expect(
+      screen.getByText("Restore Alertmanager silence")
+    ).toBeInTheDocument();
+  });
+
+  it("opens the modal without closing the host sidebar", async () => {
+    const toggleSidebar = jest.fn();
+    (useProviders as jest.Mock).mockReturnValue({
+      data: { installed_providers: [installedProvider()] },
+    });
+    (useApi as jest.Mock).mockReturnValue(mockApi);
+    mockApi.get.mockResolvedValue(emptySilences);
+    render(
+      <AlertMenu
+        alert={alert}
+        presetName="feed"
+        isInSidebar={true}
+        toggleSidebar={toggleSidebar}
+      />
+    );
+
+    fireEvent.click(screen.getByText("Silence in Alertmanager"));
+
+    expect(await screen.findByRole("dialog")).toBeInTheDocument();
+    expect(toggleSidebar).not.toHaveBeenCalled();
+  });
+
+  it("hides actions when only the provider type matches", () => {
+    renderMenu(installedProvider({ id: "another-prometheus" }));
+
+    expect(
+      screen.queryByText("Silence in Alertmanager")
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByText("Restore Alertmanager silence")
+    ).not.toBeInTheDocument();
+  });
+
+  it("hides actions for a non-Prometheus provider with the same id", () => {
+    renderMenu(installedProvider({ type: "victoriametrics" }));
+
+    expect(
+      screen.queryByText("Silence in Alertmanager")
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByText("Restore Alertmanager silence")
+    ).not.toBeInTheDocument();
+  });
+
+  it("hides actions when Alertmanager URL is not configured", () => {
+    renderMenu(
+      installedProvider({
+        details: { authentication: { alertmanager_url: "" } },
+      })
+    );
+
+    expect(
+      screen.queryByText("Silence in Alertmanager")
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByText("Restore Alertmanager silence")
+    ).not.toBeInTheDocument();
+  });
+});
+
+describe("AlertmanagerSilenceModal", () => {
+  beforeEach(() => {
+    mockApi.get.mockReset().mockResolvedValue(emptySilences);
+    mockApi.post.mockReset();
+    mockApi.delete.mockReset();
+    mockAlertsMutator.mockReset().mockResolvedValue(undefined);
+    mockRevalidateMultiple.mockReset().mockResolvedValue(undefined);
+    (useApi as jest.Mock).mockReturnValue(mockApi);
+    (useRevalidateMultiple as jest.Mock).mockReturnValue(
+      mockRevalidateMultiple
+    );
+  });
+
+  it("loads and displays the current alert status and silence list", async () => {
+    mockApi.get.mockResolvedValue({
+      ...emptySilences,
+      alertStatus: "suppressed",
+      silences: [
+        activeSilence,
+        {
+          ...activeSilence,
+          operationId: "operation-2",
+          silenceId: "silence-2",
+          status: "delete_pending",
+        },
+      ],
+    });
+
+    renderModal();
+
+    expect(await screen.findByText("silence-1")).toBeInTheDocument();
+    expect(screen.getByText("silence-2")).toBeInTheDocument();
+    expect(screen.getByText("operation-1")).toBeInTheDocument();
+    expect(screen.getByText("delete_pending")).toBeInTheDocument();
+    expect(screen.getByText("Alert status: suppressed")).toBeInTheDocument();
+    expect(mockApi.get).toHaveBeenCalledWith(
+      "/alerts/fp-1/alertmanager-silence"
+    );
+  });
+
+  it("validates required fields only on submit and links accessible errors", async () => {
+    const handleClose = renderModal();
+    const endsAt = screen.getByLabelText("Ends at");
+    const comment = screen.getByLabelText("Comment");
+
+    expect(endsAt).toHaveAttribute("aria-invalid", "false");
+    expect(comment).toHaveAttribute("aria-invalid", "false");
+    expect(screen.queryByText("Comment is required.")).not.toBeInTheDocument();
+
+    fireEvent.change(comment, { target: { value: "   " } });
+    expect(screen.queryByText("Comment is required.")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Create silence" }));
+
+    expect(await screen.findByText("Comment is required.")).toBeInTheDocument();
+    expect(comment).toHaveAttribute("aria-invalid", "true");
+    expect(comment.getAttribute("aria-describedby")).toContain(
+      screen.getByText("Comment is required.").id
+    );
+    expect(mockApi.post).not.toHaveBeenCalled();
+    expect(handleClose).not.toHaveBeenCalled();
+
+    fireEvent.change(comment, { target: { value: "Investigating" } });
+    expect(comment).toHaveAttribute("aria-invalid", "false");
+    expect(screen.queryByText("Comment is required.")).not.toBeInTheDocument();
+  });
+
+  it("rejects a missing or non-future end time without sending a request", async () => {
+    renderModal();
+    const endsAt = screen.getByLabelText("Ends at");
+
+    fireEvent.change(endsAt, { target: { value: "" } });
+    fireEvent.change(screen.getByLabelText("Comment"), {
+      target: { value: "Investigating" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Create silence" }));
+
+    expect(await screen.findByText("Ends at is required.")).toBeInTheDocument();
+    expect(endsAt).toHaveAttribute("aria-invalid", "true");
+    expect(mockApi.post).not.toHaveBeenCalled();
+
+    fireEvent.change(endsAt, {
+      target: { value: "January 1, 2020 12:00:00 AM" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Create silence" }));
+
+    expect(
+      await screen.findByText("Ends at must be a finite time in the future.")
+    ).toBeInTheDocument();
+    expect(mockApi.post).not.toHaveBeenCalled();
+  });
+
+  it("posts the exact RFC3339 end time and trimmed comment, then revalidates alerts and presets", async () => {
+    mockApi.post.mockResolvedValue(activeSilence);
+    renderModal();
+    fillValidForm("  Planned maintenance  ");
+
+    fireEvent.click(screen.getByRole("button", { name: "Create silence" }));
+
+    await waitFor(() =>
+      expect(mockApi.post).toHaveBeenCalledWith(
+        "/alerts/fp-1/alertmanager-silence",
+        {
+          endsAt: new Date(2099, 0, 1, 0, 0, 0).toISOString(),
+          comment: "Planned maintenance",
+        }
+      )
+    );
+    await waitFor(() => expect(mockAlertsMutator).toHaveBeenCalledTimes(1));
+    expect(mockRevalidateMultiple).toHaveBeenCalledWith(["/preset"]);
+  });
+
+  it("restores all known silences and revalidates alerts and presets", async () => {
+    mockApi.get.mockResolvedValue({
+      ...emptySilences,
+      alertStatus: "suppressed",
+      silences: [activeSilence],
+    });
+    mockApi.delete.mockResolvedValue({
+      status: "deleted",
+      alertStatus: "firing",
+    });
+    renderModal();
+
+    fireEvent.click(
+      await screen.findByRole("button", {
+        name: "Restore Alertmanager silence",
+      })
+    );
+
+    await waitFor(() =>
+      expect(mockApi.delete).toHaveBeenCalledWith(
+        "/alerts/fp-1/alertmanager-silence"
+      )
+    );
+    await waitFor(() => expect(mockAlertsMutator).toHaveBeenCalledTimes(1));
+    expect(mockRevalidateMultiple).toHaveBeenCalledWith(["/preset"]);
+  });
+
+  it("keeps the modal open and exposes structured partial synchronization details", async () => {
+    const detail = {
+      message:
+        "Alertmanager silence was created but local synchronization failed",
+      operationId: "operation-9",
+      silenceId: "silence-9",
+      localState: "active",
+      remoteState: "active",
+      synchronizationState: "remote_confirmed_local_failed",
+      retryable: true,
+    };
+    mockApi.post.mockRejectedValue(
+      new KeepApiError(
+        "Request failed",
+        "/alerts/fp-1/alertmanager-silence",
+        "Try again",
+        { detail },
+        500
+      )
+    );
+    const handleClose = renderModal();
+    fillValidForm();
+
+    fireEvent.click(screen.getByRole("button", { name: "Create silence" }));
+
+    expect(await screen.findByText(detail.message)).toBeInTheDocument();
+    expect(
+      screen.getByText("Synchronization state: remote_confirmed_local_failed")
+    ).toBeInTheDocument();
+    expect(screen.getByText("Operation ID: operation-9")).toBeInTheDocument();
+    expect(screen.getByText("Silence ID: silence-9")).toBeInTheDocument();
+    expect(screen.getByText("Local state: active")).toBeInTheDocument();
+    expect(screen.getByText("Remote state: active")).toBeInTheDocument();
+    expect(screen.getByText("Retryable: Yes")).toBeInTheDocument();
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    expect(handleClose).not.toHaveBeenCalled();
+    expect(mockAlertsMutator).not.toHaveBeenCalled();
+  });
+
+  it("displays list loading errors without closing the modal", async () => {
+    mockApi.get.mockRejectedValue(new Error("Alertmanager is unavailable"));
+    const handleClose = renderModal();
+
+    expect(
+      await screen.findByText("Failed to load Alertmanager silences.")
+    ).toBeInTheDocument();
+    expect(screen.getByText("Alertmanager is unavailable")).toBeInTheDocument();
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    expect(handleClose).not.toHaveBeenCalled();
+  });
+});

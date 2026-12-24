@@ -47,6 +47,7 @@ import {
 } from "@/components/ui/ImagePreviewTooltip";
 import { useExpandedRows } from "@/utils/hooks/useExpandedRows";
 import { useConfig } from "@/utils/hooks/useConfig";
+import { AlertmanagerSilenceModal } from "@/features/alerts/alertmanager-silence";
 
 interface Props {
   alert: AlertDto;
@@ -67,6 +68,7 @@ interface MenuItem {
   onClick: () => void;
   disabled?: boolean;
   show?: boolean;
+  keepSidebarOpen?: boolean;
 }
 
 // Add the tooltip type
@@ -95,6 +97,8 @@ export function AlertMenu({
     []
   );
   const [showActionsOnHover] = useLocalStorage("alert-action-tray-hover", true);
+  const [isAlertmanagerSilenceModalOpen, setIsAlertmanagerSilenceModalOpen] =
+    useState(false);
   const { isRowExpanded, toggleRowExpanded } = useExpandedRows(presetName);
   const expanded = isRowExpanded(alert.fingerprint);
 
@@ -407,6 +411,12 @@ export function AlertMenu({
   const fingerprint = alert.fingerprint;
 
   const provider = installedProviders.find((p) => p.type === alert.source[0]);
+  const alertmanagerProvider = installedProviders.find(
+    (installedProvider) =>
+      installedProvider.id === alert.providerId &&
+      installedProvider.type === "prometheus" &&
+      Boolean(installedProvider.details?.authentication?.alertmanager_url)
+  );
 
   const onDismiss = useCallback(async () => {
     setDismissModalAlert?.([alert]);
@@ -521,6 +531,20 @@ export function AlertMenu({
       })) ?? []),
       {
         icon: IoNotificationsOffOutline,
+        label: "Silence in Alertmanager",
+        onClick: () => setIsAlertmanagerSilenceModalOpen(true),
+        show: Boolean(alertmanagerProvider),
+        keepSidebarOpen: true,
+      },
+      {
+        icon: CheckCircleIcon,
+        label: "Restore Alertmanager silence",
+        onClick: () => setIsAlertmanagerSilenceModalOpen(true),
+        show: Boolean(alertmanagerProvider),
+        keepSidebarOpen: true,
+      },
+      {
+        icon: IoNotificationsOffOutline,
         label: alert.dismissed ? "Restore" : "Dismiss",
         onClick: onDismiss,
       },
@@ -551,6 +575,7 @@ export function AlertMenu({
       isMethodEnabled,
       openMethodModal,
       setChangeStatusAlert,
+      alertmanagerProvider,
     ]
   );
 
@@ -559,29 +584,40 @@ export function AlertMenu({
     [menuItems]
   );
 
+  const alertmanagerSilenceModal = alertmanagerProvider ? (
+    <AlertmanagerSilenceModal
+      alert={alert}
+      isOpen={isAlertmanagerSilenceModalOpen}
+      handleClose={() => setIsAlertmanagerSilenceModalOpen(false)}
+    />
+  ) : null;
+
   if (isInSidebar) {
     return (
-      <Menu as="div" className="w-full">
-        <div className="flex gap-2 w-full flex-wrap">
-          {visibleMenuItems.map((item, index) => {
-            const Icon = item.icon;
-            return (
-              <button
-                key={item.label + index}
-                onClick={() => {
-                  item.onClick();
-                  toggleSidebar?.();
-                }}
-                disabled={item.disabled}
-                className="flex items-center space-x-2 px-3 py-2 text-sm text-gray-700 hover:bg-gray-100 disabled:opacity-50 rounded-tremor-default"
-              >
-                <Icon className="w-4 h-4" />
-                <span>{item.label}</span>
-              </button>
-            );
-          })}
-        </div>
-      </Menu>
+      <>
+        <Menu as="div" className="w-full">
+          <div className="flex gap-2 w-full flex-wrap">
+            {visibleMenuItems.map((item, index) => {
+              const Icon = item.icon;
+              return (
+                <button
+                  key={item.label + index}
+                  onClick={() => {
+                    item.onClick();
+                    if (!item.keepSidebarOpen) toggleSidebar?.();
+                  }}
+                  disabled={item.disabled}
+                  className="flex items-center space-x-2 px-3 py-2 text-sm text-gray-700 hover:bg-gray-100 disabled:opacity-50 rounded-tremor-default"
+                >
+                  <Icon className="w-4 h-4" />
+                  <span>{item.label}</span>
+                </button>
+              );
+            })}
+          </div>
+        </Menu>
+        {alertmanagerSilenceModal}
+      </>
     );
   }
 
@@ -606,6 +642,7 @@ export function AlertMenu({
       {tooltipPosition && imageUrl && !imageError && (
         <ImagePreviewTooltip imageUrl={imageUrl} position={tooltipPosition} />
       )}
+      {alertmanagerSilenceModal}
     </div>
   );
 }
