@@ -1,5 +1,6 @@
 import enum
 import logging
+import re
 from datetime import datetime, timezone
 
 from fastapi import HTTPException
@@ -55,8 +56,18 @@ class AlertmanagerSilencesBl:
         return cls._as_utc(value).isoformat().replace("+00:00", "Z")
 
     @staticmethod
-    def _error_text(error: Exception) -> str:
-        return str(error)[: AlertmanagerSilencesBl.ERROR_TEXT_LIMIT]
+    def _error_text(error: Exception, provider=None) -> str:
+        text = re.sub(
+            r"\b(https?://)[^/\s]+@",
+            r"\1[redacted]@",
+            str(error),
+        )
+        config = getattr(provider, "authentication_config", None)
+        for field in ("alertmanager_username", "alertmanager_password"):
+            value = getattr(config, field, None)
+            if isinstance(value, str) and value:
+                text = text.replace(value, "[redacted]")
+        return text[: AlertmanagerSilencesBl.ERROR_TEXT_LIMIT]
 
     @staticmethod
     def _error_detail(
@@ -496,7 +507,7 @@ class AlertmanagerSilencesBl:
             try:
                 provider.delete_alertmanager_silence(silence.silence_id)
             except Exception as error:
-                silence.last_error = self._error_text(error)
+                silence.last_error = self._error_text(error, provider)
                 silence.updated_at = datetime.utcnow()
                 self.session.add(silence)
                 self.session.commit()
@@ -675,13 +686,13 @@ class AlertmanagerSilencesBl:
                 provider.get_alertmanager_alerts()
             )
         except Exception as error:
-            errors.append(f"alerts snapshot: {self._error_text(error)}")
+            errors.append(f"alerts snapshot: {self._error_text(error, provider)}")
         try:
             remote_silences = self._remote_silence_snapshot(
                 provider.get_alertmanager_silences()
             )
         except Exception as error:
-            errors.append(f"silences snapshot: {self._error_text(error)}")
+            errors.append(f"silences snapshot: {self._error_text(error, provider)}")
 
         if remote_silences is not None:
             affected.update(
@@ -1023,7 +1034,7 @@ class AlertmanagerSilencesBl:
             if not remote_silence_id:
                 raise ValueError("Alertmanager returned an empty silence ID")
         except Exception as error:
-            silence.last_error = self._error_text(error)
+            silence.last_error = self._error_text(error, provider)
             silence.updated_at = datetime.utcnow()
             self.session.add(silence)
             self.session.commit()
@@ -1158,7 +1169,7 @@ class AlertmanagerSilencesBl:
             try:
                 provider.delete_alertmanager_silence(silence.silence_id)
             except Exception as error:
-                silence.last_error = self._error_text(error)
+                silence.last_error = self._error_text(error, provider)
                 silence.updated_at = datetime.utcnow()
                 failures.append(silence)
             else:

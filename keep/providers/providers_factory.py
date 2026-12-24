@@ -511,11 +511,16 @@ class ProvidersFactory:
             provider_copy.provider_metadata = p.provider_metadata
             try:
                 provider_auth = {"name": p.name}
+                alertmanager_configured = False
                 if include_details:
                     provider_auth.update(
                         secret_manager.read_secret(
                             secret_name=p.configuration_key, is_json=True
                         )
+                    )
+                if p.type == "prometheus":
+                    alertmanager_configured = bool(
+                        provider_auth.get("authentication", {}).get("alertmanager_url")
                     )
                 if READ_ONLY_MODE and not override_readonly:
                     if "authentication" in provider_auth:
@@ -524,6 +529,11 @@ class ProvidersFactory:
                             for key in provider_auth["authentication"]
                             if isinstance(provider_auth["authentication"][key], str)
                         }
+                if p.type == "prometheus":
+                    provider_auth.get("authentication", {}).pop(
+                        "alertmanager_password", None
+                    )
+                    provider_copy.alertmanager_configured = alertmanager_configured
             # Somehow the provider is installed but the secret is missing, probably bug in deletion
             # TODO: solve its root cause
             except Exception as e:

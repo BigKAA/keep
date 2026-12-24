@@ -274,12 +274,25 @@ class ProvidersService:
             if isinstance(pulling_enabled, str):
                 pulling_enabled = pulling_enabled.lower() == "true"
 
+            context_manager = ContextManager(tenant_id=tenant_id)
+            if (
+                provider.type == "prometheus"
+                and "alertmanager_password" not in provider_info
+            ):
+                existing_config = SecretManagerFactory.get_secret_manager(
+                    context_manager
+                ).read_secret(provider.configuration_key, is_json=True)
+                existing_password = existing_config.get("authentication", {}).get(
+                    "alertmanager_password"
+                )
+                if existing_password:
+                    provider_info["alertmanager_password"] = existing_password
+
             provider_config = {
                 "authentication": provider_info,
                 "name": provider.name,
             }
 
-            context_manager = ContextManager(tenant_id=tenant_id)
             try:
                 provider_instance = ProvidersFactory.get_provider(
                     context_manager, provider_id, provider.type, provider_config
@@ -309,8 +322,12 @@ class ProvidersService:
                 },
             )
 
+        response_config = provider_config.copy()
+        if provider.type == "prometheus":
+            response_config["authentication"] = provider_config["authentication"].copy()
+            response_config["authentication"].pop("alertmanager_password", None)
         return {
-            "details": provider_config,
+            "details": response_config,
             "validatedScopes": validated_scopes,
         }
 
@@ -546,9 +563,10 @@ class ProvidersService:
 
             for provider_name, provider_config in env_providers.items():
                 provider_info = provider_config.get("authentication", {})
-                install_webhook_env = os.environ.get(
-                    "KEEP_PROVIDERS_INSTALL_WEBHOOKS", "true"
-                ).lower() == "true"
+                install_webhook_env = (
+                    os.environ.get("KEEP_PROVIDERS_INSTALL_WEBHOOKS", "true").lower()
+                    == "true"
+                )
                 install_webhook = provider_config.get(
                     "install_webhook", install_webhook_env
                 )
@@ -620,9 +638,12 @@ class ProvidersService:
                             provider_type = provider_yaml["type"]
                             provider_config = provider_yaml.get("authentication", {})
 
-                            install_webhook_env = os.environ.get(
-                                "KEEP_PROVIDERS_INSTALL_WEBHOOKS", "false"
-                            ).lower() == "true"
+                            install_webhook_env = (
+                                os.environ.get(
+                                    "KEEP_PROVIDERS_INSTALL_WEBHOOKS", "false"
+                                ).lower()
+                                == "true"
+                            )
                             install_webhook = provider_yaml.get(
                                 "install_webhook", install_webhook_env
                             )
@@ -668,11 +689,16 @@ class ProvidersService:
                                         provider_type=installed_provider["type"],
                                         provider_id=installed_provider["id"],
                                     )
-                                    logger.info(f"Webhook installed for {provider_name}")
+                                    logger.info(
+                                        f"Webhook installed for {provider_name}"
+                                    )
                                 except Exception as e:
                                     logger.error(
                                         "Error installing webhook for provider from directory",
-                                        extra={"provider_name": provider_name, "exception": e},
+                                        extra={
+                                            "provider_name": provider_name,
+                                            "exception": e,
+                                        },
                                     )
                             else:
                                 logger.info(

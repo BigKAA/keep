@@ -4,6 +4,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 from uuid import UUID
 
@@ -764,8 +765,14 @@ class TestAlertmanagerSilenceAPI:
     ):
         fingerprint = _create_source_alert(db_session, create_alert)
         provider, _ = _mock_provider(monkeypatch)
+        provider.authentication_config = SimpleNamespace(
+            alertmanager_username="secret-user",
+            alertmanager_password="secret-password",
+            alertmanager_url="https://secret-user:secret-password@alertmanager.example.com",
+        )
         provider.create_alertmanager_silence.side_effect = requests.Timeout(
-            "secret-password " + "x" * 1000
+            "https://secret-user:secret-password@alertmanager.example.com "
+            "secret-password secret-user " + "x" * 1000
         )
 
         response = client.post(
@@ -786,6 +793,9 @@ class TestAlertmanagerSilenceAPI:
         assert silence.state == "creating"
         assert silence.silence_id is None
         assert len(silence.last_error) <= 500
+        assert "secret-password" not in silence.last_error
+        assert "secret-user" not in silence.last_error
+        assert "https://[redacted]@alertmanager.example.com" in silence.last_error
         assert _get_enrichment(db_session) is None
 
     def test_delete_of_unconfirmed_create_keeps_status_and_operation_recoverable(

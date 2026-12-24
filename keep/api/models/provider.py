@@ -56,4 +56,5 @@ class Provider(BaseModel):
     provisioned: bool = False
     health: bool = False
     provider_metadata: dict[str, Any] | None = Field(default_factory=dict)
+    alertmanager_configured: bool = False
     docs_slug: str | None = None
