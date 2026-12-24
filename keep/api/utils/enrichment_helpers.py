@@ -26,9 +26,13 @@ def effective_alertmanager_status(
     source_status: str, enrichments: dict, now: datetime | None = None
 ) -> str:
     source_status = getattr(source_status, "value", source_status)
+    enriched_status = enrichments.get("status", source_status)
+    enriched_status = getattr(enriched_status, "value", enriched_status)
+    if str(source_status) == AlertStatus.RESOLVED.value:
+        return AlertStatus.RESOLVED.value
     silences = enrichments.get("alertmanagerSilences")
     if not isinstance(silences, list):
-        return str(source_status)
+        return str(enriched_status)
     now = now or datetime.now(timezone.utc)
     suppressing_states = []
     for silence in silences:
@@ -42,7 +46,9 @@ def effective_alertmanager_status(
             ends_at = ends_at.replace(tzinfo=timezone.utc)
         if is_suppressing_silence(silence.get("status"), now, ends_at):
             suppressing_states.append(silence["status"])
-    return effective_alert_status(str(source_status), suppressing_states)
+    if not suppressing_states:
+        return str(enriched_status)
+    return effective_alert_status(str(enriched_status), suppressing_states)
 
 
 def javascript_iso_format(last_received: str) -> str:

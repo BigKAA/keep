@@ -169,7 +169,9 @@ def _set_silence_enrichment(
         }
         for silence in silences
     ]
-    enrichments = {"status": status, "alertmanagerSilences": payloads}
+    enrichments = {"alertmanagerSilences": payloads}
+    if status is not None:
+        enrichments["status"] = status
     if disposable_status:
         enrichments["disposable_status"] = {
             "value": status,
@@ -805,9 +807,68 @@ def test_expired_or_nonmatching_silence_cannot_override_source_status(
         ]
     else:
         silences = []
-    _set_silence_enrichment(db_session, silences=silences)
+    _set_silence_enrichment(db_session, silences=silences, status=None)
     alert = db_session.query(Alert).one()
 
     dto = convert_db_alerts_to_dto_alerts([alert], session=db_session)[0]
 
     assert dto.status == "firing"
+
+
+def _silences_for_status_guard(silence_kind):
+    if silence_kind == "empty":
+        return []
+    ends_at = datetime.now(timezone.utc) + (
+        timedelta(hours=1) if silence_kind == "active" else timedelta(seconds=-1)
+    )
+    return [_remote_silence(ends_at=ends_at)]
+
+
+def _expected_manual_status(enriched_status, silence_kind):
+    if enriched_status == "resolved" or silence_kind != "active":
+        return enriched_status
+    return "suppressed"
+
+
+@pytest.mark.parametrize("enriched_status", ["resolved", "acknowledged"])
+@pytest.mark.parametrize("silence_kind", ["empty", "expired", "active"])
+def test_dto_preserves_manual_status_without_suppressing_silence(
+    db_session, enriched_status, silence_kind
+):
+    _add_alert(db_session)
+    _set_silence_enrichment(
+        db_session,
+        silences=_silences_for_status_guard(silence_kind),
+        status=enriched_status,
+    )
+    alert = db_session.query(Alert).one()
+
+    dto = convert_db_alerts_to_dto_alerts([alert], session=db_session)[0]
+
+    assert dto.status == _expected_manual_status(enriched_status, silence_kind)
+
+
+@pytest.mark.parametrize("enriched_status", ["resolved", "acknowledged"])
+@pytest.mark.parametrize("silence_kind", ["empty", "expired", "active"])
+def test_process_preserves_manual_status_without_suppressing_silence(
+    db_session, create_alert, monkeypatch, enriched_status, silence_kind
+):
+    fingerprint = "keep-1"
+    monkeypatch.setattr(
+        "keep.api.tasks.process_event_task.get_pusher_client", lambda: MagicMock()
+    )
+    create_alert(
+        fingerprint,
+        AlertStatus.FIRING,
+        datetime.utcnow(),
+        {"source": ["keep"], "sourceLabels": SOURCE_LABELS},
+    )
+    _set_silence_enrichment(
+        db_session,
+        silences=_silences_for_status_guard(silence_kind),
+        status=enriched_status,
+    )
+
+    processed = _process_incoming_alert(fingerprint, "firing")
+
+    assert processed[0].status == _expected_manual_status(enriched_status, silence_kind)

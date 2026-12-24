@@ -1,4 +1,5 @@
 import importlib.util
+import logging
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -101,6 +102,7 @@ def test_db_model_persists_operation_and_lifecycle_fields():
     assert silence.ends_at == now + timedelta(hours=1)
     assert silence.origin == "keep"
     assert silence.state == "creating"
+    assert silence.delete_requested is False
     assert silence.created_by == "user@example.com"
     assert silence.comment == "Planned maintenance"
     assert silence.created_at is not None
@@ -261,8 +263,10 @@ def test_migration_upgrade_creates_table_and_indexes_and_downgrade_removes_them(
             "created_at",
             "updated_at",
             "last_error",
+            "delete_requested",
         }
         assert columns["silence_id"]["nullable"] is True
+        assert columns["delete_requested"]["nullable"] is False
         assert columns["last_error"]["nullable"] is True
         assert {
             index["name"]: index["column_names"]
@@ -307,6 +311,7 @@ def test_migration_upgrade_supports_persistent_round_trip():
             ends_at=now + timedelta(hours=1),
             origin="alertmanager",
             state="active",
+            delete_requested=True,
             created_by="user@example.com",
             comment="Planned maintenance",
         )
@@ -317,6 +322,7 @@ def test_migration_upgrade_supports_persistent_round_trip():
         assert silence.operation_id is not None
         assert silence.silence_id == "remote-id"
         assert silence.matchers == [{"name": "severity", "value": "critical"}]
+        assert silence.delete_requested is True
 
 
 API_PATH = "/alerts/{fingerprint}/alertmanager-silence"
@@ -824,6 +830,68 @@ class TestAlertmanagerSilenceAPI:
         assert str(silence.operation_id) == operation_id
         assert silence.state == "deleted"
         assert _get_enrichment(db_session).enrichments["status"] == "firing"
+
+    def test_reconciliation_deletes_recovered_create_with_delete_intent(
+        self, db_session, client, test_app, create_alert, monkeypatch
+    ):
+        from keep.api.bl.alertmanager_silences_bl import AlertmanagerSilencesBl
+
+        fingerprint = _create_source_alert(db_session, create_alert)
+        provider, _ = _mock_provider(monkeypatch)
+        provider.create_alertmanager_silence.side_effect = requests.Timeout()
+
+        create_response = client.post(
+            API_PATH.format(fingerprint=fingerprint), json=_create_payload()
+        )
+        delete_response = client.delete(API_PATH.format(fingerprint=fingerprint))
+
+        assert create_response.status_code == 502
+        assert delete_response.status_code == 502
+        silence = db_session.query(AlertmanagerSilence).one()
+        operation_id = str(silence.operation_id)
+        assert silence.state == "creating"
+        assert silence.silence_id is None
+        assert _get_enrichment(db_session).enrichments["status"] == "firing"
+        provider.delete_alertmanager_silence.assert_not_called()
+
+        provider.get_alertmanager_alerts.return_value = []
+        provider.get_alertmanager_silences.return_value = [
+            {
+                "id": "remote-created-before-timeout",
+                "matchers": [],
+                "startsAt": datetime.now(timezone.utc).isoformat(),
+                "endsAt": (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(),
+                "createdBy": SINGLE_TENANT_EMAIL,
+                "comment": silence.comment,
+                "status": {"state": "active"},
+            }
+        ]
+        provider.create_alertmanager_silence.reset_mock()
+        provider.create_alertmanager_silence.side_effect = None
+        monkeypatch.setattr(
+            "keep.api.bl.alertmanager_silences_bl.get_pusher_client",
+            lambda: MagicMock(),
+        )
+        monkeypatch.setattr(
+            "keep.api.bl.alertmanager_silences_bl.ElasticClient", MagicMock()
+        )
+
+        AlertmanagerSilencesBl.run_reconciliation(
+            logging.getLogger(__name__), session=db_session
+        )
+
+        provider.delete_alertmanager_silence.assert_called_once_with(
+            "remote-created-before-timeout"
+        )
+        provider.create_alertmanager_silence.assert_not_called()
+        db_session.refresh(silence)
+        assert str(silence.operation_id) == operation_id
+        assert silence.state == "deleted"
+        assert silence.delete_requested is True
+        assert _get_enrichment(db_session).enrichments == {
+            "status": "firing",
+            "alertmanagerSilences": [],
+        }
 
     def test_remote_create_success_with_local_failure_is_explicitly_retryable(
         self, db_session, client, test_app, create_alert, monkeypatch

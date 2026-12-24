@@ -21,6 +21,7 @@ class AlertmanagerSilence(SQLModel, table=True):
     ends_at: datetime = Field(sa_column=Column(DATETIME_COLUMN_TYPE, nullable=False))
     origin: str = Field(nullable=False)
     state: str = Field(default=AlertmanagerSilenceState.CREATING.value, nullable=False)
+    delete_requested: bool = Field(default=False, nullable=False)
     created_by: str = Field(nullable=False)
     comment: str = Field(nullable=False)
     created_at: datetime = Field(default_factory=datetime.utcnow, nullable=False)

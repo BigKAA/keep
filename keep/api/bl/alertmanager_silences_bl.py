@@ -361,6 +361,9 @@ class AlertmanagerSilencesBl:
         if silence.state in (
             AlertmanagerSilenceState.DELETE_PENDING.value,
             AlertmanagerSilenceState.DELETED.value,
+        ) or (
+            silence.state == AlertmanagerSilenceState.CREATING.value
+            and silence.delete_requested
         ):
             return False
         state = (
@@ -413,7 +416,13 @@ class AlertmanagerSilencesBl:
         affected = set()
         deleted_ids = set()
         for silence in self._provider_silences(provider_id):
-            if silence.state != AlertmanagerSilenceState.DELETE_PENDING.value:
+            if not (
+                silence.state == AlertmanagerSilenceState.DELETE_PENDING.value
+                or (
+                    silence.state == AlertmanagerSilenceState.CREATING.value
+                    and silence.delete_requested
+                )
+            ):
                 continue
             if not silence.silence_id:
                 silence.last_error = "Remote silence ID is unknown"
@@ -946,6 +955,7 @@ class AlertmanagerSilencesBl:
             ),
         )
         for silence in silences:
+            silence.delete_requested = True
             if silence.state != AlertmanagerSilenceState.CREATING.value:
                 silence.state = AlertmanagerSilenceState.DELETE_PENDING.value
             silence.updated_at = datetime.utcnow()
