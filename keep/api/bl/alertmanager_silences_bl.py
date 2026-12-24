@@ -398,7 +398,8 @@ class AlertmanagerSilencesBl:
             ),
         )
         for silence in silences:
-            silence.state = AlertmanagerSilenceState.DELETE_PENDING.value
+            if silence.state != AlertmanagerSilenceState.CREATING.value:
+                silence.state = AlertmanagerSilenceState.DELETE_PENDING.value
             silence.updated_at = datetime.utcnow()
             self.session.add(silence)
         self.session.commit()
@@ -415,7 +416,6 @@ class AlertmanagerSilencesBl:
             try:
                 provider.delete_alertmanager_silence(silence.silence_id)
             except Exception as error:
-                silence.state = AlertmanagerSilenceState.DELETE_PENDING.value
                 silence.last_error = self._error_text(error)
                 silence.updated_at = datetime.utcnow()
                 failures.append(silence)

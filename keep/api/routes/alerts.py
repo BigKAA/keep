@@ -339,26 +339,31 @@ def get_alert_history(
 def _notify_alertmanager_silence_change(
     tenant_id: str, fingerprint: str, session: Session
 ) -> None:
-    alerts = get_alerts_by_fingerprint(tenant_id, fingerprint, limit=1)
-    if not alerts:
-        return
-    enriched_alerts_dto = convert_db_alerts_to_dto_alerts(alerts, session=session)
     try:
-        elastic_client = ElasticClient(tenant_id)
-        elastic_client.index_alert(alert=enriched_alerts_dto[0])
-    except Exception:
-        logger.exception("Failed to push Alertmanager silence change to elasticsearch")
-
-    pusher_client = get_pusher_client()
-    if pusher_client:
+        alerts = get_alerts_by_fingerprint(tenant_id, fingerprint, limit=1)
+        if not alerts:
+            return
+        enriched_alerts_dto = convert_db_alerts_to_dto_alerts(alerts, session=session)
         try:
-            pusher_client.trigger(
-                f"private-{tenant_id}",
-                "poll-alerts",
-                {"fingerprints": fingerprints_for_poll_payload([fingerprint])},
-            )
+            elastic_client = ElasticClient(tenant_id)
+            elastic_client.index_alert(alert=enriched_alerts_dto[0])
         except Exception:
-            logger.exception("Failed to tell client to poll alerts")
+            logger.exception(
+                "Failed to push Alertmanager silence change to elasticsearch"
+            )
+
+        pusher_client = get_pusher_client()
+        if pusher_client:
+            try:
+                pusher_client.trigger(
+                    f"private-{tenant_id}",
+                    "poll-alerts",
+                    {"fingerprints": fingerprints_for_poll_payload([fingerprint])},
+                )
+            except Exception:
+                logger.exception("Failed to tell client to poll alerts")
+    except Exception:
+        logger.exception("Failed to notify about Alertmanager silence change")
 
 
 @router.post(

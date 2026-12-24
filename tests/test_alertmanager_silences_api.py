@@ -776,6 +776,55 @@ class TestAlertmanagerSilenceAPI:
         assert len(silence.last_error) <= 500
         assert _get_enrichment(db_session) is None
 
+    def test_delete_of_unconfirmed_create_keeps_status_and_operation_recoverable(
+        self, db_session, client, test_app, create_alert, monkeypatch
+    ):
+        fingerprint = _create_source_alert(db_session, create_alert)
+        provider, _ = _mock_provider(monkeypatch)
+        provider.create_alertmanager_silence.side_effect = requests.Timeout()
+
+        create_response = client.post(
+            API_PATH.format(fingerprint=fingerprint), json=_create_payload()
+        )
+
+        assert create_response.status_code == 502
+        silence = db_session.query(AlertmanagerSilence).one()
+        operation_id = str(silence.operation_id)
+        assert silence.state == "creating"
+        assert silence.silence_id is None
+        assert f"keep-operation-id: {operation_id}" in silence.comment
+        assert _get_enrichment(db_session) is None
+
+        delete_response = client.delete(API_PATH.format(fingerprint=fingerprint))
+
+        assert delete_response.status_code == 502
+        detail = delete_response.json()["detail"]
+        assert detail["operationId"] == operation_id
+        assert detail["localState"] == "creating"
+        assert detail["retryable"] is True
+        provider.delete_alertmanager_silence.assert_not_called()
+        db_session.refresh(silence)
+        assert silence.state == "creating"
+        assert silence.silence_id is None
+        enrichment = _get_enrichment(db_session).enrichments
+        assert enrichment["status"] == "firing"
+        assert enrichment["alertmanagerSilences"] == []
+
+        silence.silence_id = "remote-created-before-timeout"
+        db_session.add(silence)
+        db_session.commit()
+        retry_response = client.delete(API_PATH.format(fingerprint=fingerprint))
+
+        assert retry_response.status_code == 200
+        assert retry_response.json()["alertStatus"] == "firing"
+        provider.delete_alertmanager_silence.assert_called_once_with(
+            "remote-created-before-timeout"
+        )
+        db_session.refresh(silence)
+        assert str(silence.operation_id) == operation_id
+        assert silence.state == "deleted"
+        assert _get_enrichment(db_session).enrichments["status"] == "firing"
+
     def test_remote_create_success_with_local_failure_is_explicitly_retryable(
         self, db_session, client, test_app, create_alert, monkeypatch
     ):
@@ -930,6 +979,52 @@ class TestAlertmanagerSilenceAPI:
                 "endsAt": pending.ends_at.isoformat() + "Z",
             }
         ]
+
+    @pytest.mark.parametrize(
+        "failure_target",
+        [
+            "keep.api.routes.alerts.get_alerts_by_fingerprint",
+            "keep.api.routes.alerts.convert_db_alerts_to_dto_alerts",
+            "keep.api.routes.alerts.get_pusher_client",
+        ],
+    )
+    @pytest.mark.parametrize("remote_confirmed", [True, False])
+    def test_notification_failures_preserve_primary_create_response(
+        self,
+        db_session,
+        client,
+        test_app,
+        create_alert,
+        monkeypatch,
+        caplog,
+        failure_target,
+        remote_confirmed,
+    ):
+        fingerprint = _create_source_alert(db_session, create_alert)
+        provider, _ = _mock_provider(monkeypatch)
+        if not remote_confirmed:
+            provider.create_alertmanager_silence.side_effect = requests.Timeout()
+        monkeypatch.setattr(
+            failure_target,
+            MagicMock(side_effect=RuntimeError("notification infrastructure failed")),
+        )
+        client.raise_server_exceptions = False
+
+        response = client.post(
+            API_PATH.format(fingerprint=fingerprint), json=_create_payload()
+        )
+
+        if remote_confirmed:
+            assert response.status_code == 201
+            assert response.json()["silenceId"] == "remote-uuid"
+            assert response.json()["alertStatus"] == "suppressed"
+        else:
+            assert response.status_code == 502
+            detail = response.json()["detail"]
+            assert UUID(detail["operationId"])
+            assert detail["localState"] == "creating"
+            assert detail["retryable"] is True
+        assert "Failed to notify about Alertmanager silence change" in caplog.text
 
     def test_create_and_delete_keep_resolved_alert_resolved(
         self, db_session, client, test_app, create_alert, monkeypatch
