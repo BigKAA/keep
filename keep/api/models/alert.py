@@ -97,6 +97,8 @@ class AlertDto(BaseModel):
     url: AnyHttpUrl | None = None
     imageUrl: AnyHttpUrl | None = None
     labels: dict | None = {}
+    sourceLabels: dict[str, str] | None = None
+    sourceFingerprint: str | None = None
     fingerprint: str | None = (
         None  # The fingerprint of the alert (used for alert de-duplication)
     )
