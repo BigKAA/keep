@@ -15,6 +15,7 @@ from freezegun import freeze_time
 from pydantic import ValidationError
 from sqlalchemy import UniqueConstraint, create_engine, inspect
 from sqlalchemy.orm import Session
+from sqlmodel import SQLModel
 from sqlmodel import Session as SQLModelSession
 
 from keep.api.core.dependencies import SINGLE_TENANT_EMAIL, SINGLE_TENANT_UUID
@@ -1678,3 +1679,191 @@ class TestAlertmanagerSilenceAPI:
         db_session.refresh(silence)
         assert silence.state == "expired"
         assert affected == {(SINGLE_TENANT_UUID, fingerprint)}
+
+    def test_two_initial_creates_are_serialized_across_database_sessions(
+        self, tmp_path, monkeypatch, test_app
+    ):
+        from keep.api.bl.alertmanager_silences_bl import AlertmanagerSilencesBl
+
+        engine = create_engine(
+            f"sqlite:///{tmp_path}/initial-create-race.db",
+            connect_args={"check_same_thread": False},
+        )
+        SQLModel.metadata.create_all(engine)
+        fingerprint = "keep-fingerprint"
+        with SQLModelSession(engine) as session:
+            session.add(
+                Tenant(
+                    id=SINGLE_TENANT_UUID,
+                    name="test-tenant",
+                    created_by="tests@keephq.dev",
+                )
+            )
+            session.commit()
+            _add_provider(session)
+            session.add(
+                Alert(
+                    tenant_id=SINGLE_TENANT_UUID,
+                    provider_type="prometheus",
+                    provider_id="test",
+                    fingerprint=fingerprint,
+                    alert_hash=None,
+                    event={
+                        "status": "firing",
+                        "source": ["prometheus"],
+                        "sourceLabels": {
+                            "AlertName": "HighCPU",
+                            "environment": "Production",
+                        },
+                        "sourceFingerprint": "source-fingerprint",
+                    },
+                )
+            )
+            session.commit()
+        provider, _ = _mock_provider(monkeypatch)
+        request = _create_request()(**_create_payload())
+        original_known = AlertmanagerSilencesBl._known_silences
+        first_read_barrier = threading.Barrier(2)
+        read_sessions = set()
+        remote_calls = 0
+        remote_lock = threading.Lock()
+
+        def synchronize_first_read(self, fingerprint, provider_id, states=None):
+            result = original_known(self, fingerprint, provider_id, states)
+            if id(self.session) not in read_sessions:
+                read_sessions.add(id(self.session))
+                first_read_barrier.wait(timeout=10)
+            return result
+
+        def create_remote(**kwargs):
+            nonlocal remote_calls
+            with remote_lock:
+                remote_calls += 1
+                call_number = remote_calls
+            return f"remote-initial-{call_number}"
+
+        monkeypatch.setattr(
+            AlertmanagerSilencesBl, "_known_silences", synchronize_first_read
+        )
+        provider.create_alertmanager_silence.side_effect = create_remote
+
+        def create_in_session():
+            with SQLModelSession(engine) as session:
+                try:
+                    AlertmanagerSilencesBl(SINGLE_TENANT_UUID, session).create_silence(
+                        fingerprint, request, SINGLE_TENANT_EMAIL
+                    )
+                    return 201
+                except Exception as error:
+                    return getattr(error, "status_code", 500)
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            statuses = list(executor.map(lambda _: create_in_session(), range(2)))
+
+        with SQLModelSession(engine) as session:
+            assert session.query(AlertmanagerSilence).count() == 1
+        engine.dispose()
+        assert sorted(statuses) == [201, 409]
+        assert provider.create_alertmanager_silence.call_count == 1
+
+    def test_stale_missing_snapshot_recovers_after_fresh_remote_evidence(
+        self, db_session, create_alert, monkeypatch
+    ):
+        from keep.api.bl.alertmanager_silences_bl import AlertmanagerSilencesBl
+
+        fingerprint = _create_source_alert(db_session, create_alert)
+        provider, _ = _mock_provider(monkeypatch)
+        create_started = threading.Event()
+        finish_create = threading.Event()
+        stale_snapshot_started = threading.Event()
+        release_stale_snapshot = threading.Event()
+
+        def delayed_create(**kwargs):
+            create_started.set()
+            assert finish_create.wait(timeout=10)
+            return "remote-stale-create"
+
+        def stale_silences():
+            stale_snapshot_started.set()
+            assert release_stale_snapshot.wait(timeout=10)
+            return []
+
+        provider.create_alertmanager_silence.side_effect = delayed_create
+        provider.get_alertmanager_alerts.return_value = []
+        provider.get_alertmanager_silences.side_effect = stale_silences
+        request = _create_request()(**_create_payload())
+        monkeypatch.setattr(
+            "keep.api.bl.alertmanager_silences_bl.get_pusher_client",
+            lambda: MagicMock(),
+        )
+        monkeypatch.setattr(
+            "keep.api.bl.alertmanager_silences_bl.ElasticClient", MagicMock()
+        )
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            create_future = executor.submit(
+                self._create_in_new_session, db_session, fingerprint, request
+            )
+            assert create_started.wait(timeout=10)
+            reconcile_future = executor.submit(
+                self._reconcile_in_new_session, db_session
+            )
+            assert stale_snapshot_started.wait(timeout=10)
+            finish_create.set()
+            create_future.result(timeout=10)
+            release_stale_snapshot.set()
+            reconcile_future.result(timeout=10)
+
+        silence = db_session.query(AlertmanagerSilence).one()
+        assert silence.state == "deleted"
+        provider.get_alertmanager_alerts.return_value = [
+            {
+                "fingerprint": "source-fingerprint",
+                "labels": {
+                    "AlertName": "HighCPU",
+                    "environment": "Production",
+                },
+                "status": {
+                    "state": "suppressed",
+                    "silencedBy": ["remote-stale-create"],
+                    "inhibitedBy": [],
+                },
+            }
+        ]
+        provider.get_alertmanager_silences.side_effect = None
+        provider.get_alertmanager_silences.return_value = [
+            {
+                "id": "remote-stale-create",
+                "matchers": silence.matchers,
+                "startsAt": silence.starts_at.replace(tzinfo=timezone.utc).isoformat(),
+                "endsAt": silence.ends_at.replace(tzinfo=timezone.utc).isoformat(),
+                "createdBy": SINGLE_TENANT_EMAIL,
+                "comment": silence.comment,
+                "status": {"state": "active"},
+            }
+        ]
+
+        AlertmanagerSilencesBl.run_reconciliation(
+            logging.getLogger(__name__), session=db_session
+        )
+
+        db_session.refresh(silence)
+        assert silence.state == "active"
+        assert _get_enrichment(db_session).enrichments["status"] == "suppressed"
+        assert provider.create_alertmanager_silence.call_count == 1
+
+    def _create_in_new_session(self, db_session, fingerprint, request):
+        from keep.api.bl.alertmanager_silences_bl import AlertmanagerSilencesBl
+
+        with SQLModelSession(db_session.bind) as session:
+            return AlertmanagerSilencesBl(SINGLE_TENANT_UUID, session).create_silence(
+                fingerprint, request, SINGLE_TENANT_EMAIL
+            )
+
+    def _reconcile_in_new_session(self, db_session):
+        from keep.api.bl.alertmanager_silences_bl import AlertmanagerSilencesBl
+
+        with SQLModelSession(db_session.bind) as session:
+            AlertmanagerSilencesBl.run_reconciliation(
+                logging.getLogger(__name__), session=session
+            )

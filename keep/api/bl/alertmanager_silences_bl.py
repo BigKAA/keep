@@ -447,11 +447,7 @@ class AlertmanagerSilencesBl:
     @staticmethod
     def _apply_remote_state(silence: AlertmanagerSilence, remote: dict) -> bool:
         if (
-            silence.state
-            in (
-                AlertmanagerSilenceState.DELETE_PENDING.value,
-                AlertmanagerSilenceState.DELETED.value,
-            )
+            silence.state == AlertmanagerSilenceState.DELETE_PENDING.value
             or silence.delete_requested
         ):
             return False
@@ -484,19 +480,34 @@ class AlertmanagerSilencesBl:
             if len(matches) != 1:
                 continue
             remote = matches[0]
+            managed = self._find_remote_silence(
+                provider_id, silence.fingerprint, remote["id"]
+            )
+            if managed and managed.operation_id != silence.operation_id:
+                self._merge_remote_identity_conflict(silence, managed)
+                affected.add(silence.fingerprint)
+                continue
             changed = self._apply_remote_fields(silence, remote)
             silence.silence_id = remote["id"]
             changed = self._apply_remote_state(silence, remote) or changed
             silence.last_error = None
             silence.updated_at = datetime.utcnow()
             self.session.add(silence)
+            try:
+                self.session.commit()
+            except IntegrityError:
+                self.session.rollback()
+                managed = self._query_remote_identity(
+                    silence.fingerprint, provider_id, remote["id"]
+                )
+                self.session.refresh(silence)
+                self._merge_remote_identity_conflict(silence, managed)
             affected.add(silence.fingerprint)
             if changed:
                 logger.debug(
                     "Recovered Alertmanager silence creation",
                     extra={"operation_id": str(silence.operation_id)},
                 )
-        self.session.commit()
         return affected
 
     def _retry_pending_deletes(
@@ -649,7 +660,10 @@ class AlertmanagerSilencesBl:
                         created_by="alertmanager",
                         comment="",
                     )
-                if silence.state == AlertmanagerSilenceState.DELETED.value:
+                if (
+                    silence.state == AlertmanagerSilenceState.DELETED.value
+                    and silence.delete_requested
+                ):
                     continue
                 changed = self._apply_remote_fields(
                     silence, remote, source_fingerprint=source_fingerprint
@@ -722,11 +736,6 @@ class AlertmanagerSilencesBl:
         if not getattr(provider, "alertmanager_configured", False):
             return set()
 
-        affected = {
-            silence.fingerprint
-            for silence in self._provider_silences(provider_row.id)
-            if silence.local_sync_pending
-        }
         remote_alerts = None
         remote_silences = None
         errors = []
@@ -743,6 +752,11 @@ class AlertmanagerSilencesBl:
         except Exception as error:
             errors.append(f"silences snapshot: {self._error_text(error, provider)}")
 
+        affected = {
+            silence.fingerprint
+            for silence in self._provider_silences(provider_row.id)
+            if silence.local_sync_pending
+        }
         if remote_silences is not None:
             affected.update(
                 self._recover_creating_operations(provider_row.id, remote_silences)
@@ -984,9 +998,48 @@ class AlertmanagerSilencesBl:
             if owns_session:
                 session.close()
 
+    def _query_remote_identity(
+        self, fingerprint: str, provider_id: str, silence_id: str
+    ) -> AlertmanagerSilence | None:
+        return self.session.exec(
+            select(AlertmanagerSilence).where(
+                AlertmanagerSilence.tenant_id == self.tenant_id,
+                AlertmanagerSilence.provider_id == provider_id,
+                AlertmanagerSilence.fingerprint == fingerprint,
+                AlertmanagerSilence.silence_id == silence_id,
+            )
+        ).one_or_none()
+
+    def _merge_remote_identity_conflict(
+        self,
+        original: AlertmanagerSilence,
+        managed: AlertmanagerSilence,
+    ) -> AlertmanagerSilence:
+        managed.delete_requested = managed.delete_requested or original.delete_requested
+        managed.local_sync_pending = True
+        if managed.delete_requested:
+            if managed.state != AlertmanagerSilenceState.DELETED.value:
+                managed.state = AlertmanagerSilenceState.CREATING.value
+        else:
+            managed.state = (
+                AlertmanagerSilenceState.EXPIRED.value
+                if self._as_utc(managed.ends_at) <= datetime.now(timezone.utc)
+                else AlertmanagerSilenceState.ACTIVE.value
+            )
+        if original.origin == "keep":
+            managed.origin = "keep"
+        original.state = AlertmanagerSilenceState.DELETED.value
+        original.local_sync_pending = False
+        original.updated_at = datetime.utcnow()
+        managed.updated_at = datetime.utcnow()
+        self.session.add_all([original, managed])
+        self.session.commit()
+        self.session.refresh(managed)
+        return managed
+
     def _persist_created_remote_id(
         self, silence: AlertmanagerSilence, remote_silence_id: str
-    ) -> None:
+    ) -> AlertmanagerSilence:
         statement = (
             update(AlertmanagerSilence)
             .where(AlertmanagerSilence.operation_id == silence.operation_id)
@@ -1008,6 +1061,24 @@ class AlertmanagerSilencesBl:
             self.session.execute(statement)
             self.session.commit()
             self.session.refresh(silence)
+            return silence
+        except IntegrityError:
+            self.session.rollback()
+            managed = self._query_remote_identity(
+                silence.fingerprint, silence.provider_id, remote_silence_id
+            )
+            if managed:
+                self.session.refresh(silence)
+                return self._merge_remote_identity_conflict(silence, managed)
+            detail = self._error_detail(
+                "Alertmanager silence was created but local synchronization failed",
+                silence,
+                remote_state="active",
+                retryable=True,
+                synchronization_state="remote_confirmed_local_failed",
+            )
+            detail["silenceId"] = remote_silence_id
+            raise HTTPException(status_code=500, detail=detail) from None
         except Exception:
             detail = self._error_detail(
                 "Alertmanager silence was created but local synchronization failed",
@@ -1020,6 +1091,64 @@ class AlertmanagerSilencesBl:
             self.session.rollback()
             raise HTTPException(status_code=500, detail=detail) from None
 
+    def _find_unexpired_operation(
+        self, fingerprint: str, provider_id: str
+    ) -> AlertmanagerSilence | None:
+        silences = self._known_silences(
+            fingerprint,
+            provider_id,
+            (
+                AlertmanagerSilenceState.CREATING.value,
+                AlertmanagerSilenceState.ACTIVE.value,
+                AlertmanagerSilenceState.DELETE_PENDING.value,
+            ),
+        )
+        now = datetime.now(timezone.utc)
+        return next(
+            (silence for silence in silences if self._as_utc(silence.ends_at) > now),
+            None,
+        )
+
+    def _raise_duplicate_operation(self, silence: AlertmanagerSilence) -> None:
+        state_metadata = {
+            AlertmanagerSilenceState.CREATING.value: (
+                "unknown",
+                "remote_unknown",
+                True,
+            ),
+            AlertmanagerSilenceState.ACTIVE.value: (
+                "active",
+                "already_synchronized",
+                False,
+            ),
+            AlertmanagerSilenceState.DELETE_PENDING.value: (
+                "unknown",
+                "deletion_pending",
+                True,
+            ),
+        }
+        remote_state, synchronization_state, retryable = state_metadata[silence.state]
+        raise HTTPException(
+            status_code=409,
+            detail=self._error_detail(
+                "An active Alertmanager silence already exists for this alert",
+                silence,
+                remote_state=remote_state,
+                retryable=retryable,
+                synchronization_state=synchronization_state,
+            ),
+        )
+
+    def _lock_provider_for_create(self, provider_id: str) -> None:
+        self.session.execute(
+            update(Provider)
+            .where(
+                Provider.tenant_id == self.tenant_id,
+                Provider.id == provider_id,
+            )
+            .values(installation_time=Provider.installation_time)
+        )
+
     def create_silence(
         self,
         fingerprint: str,
@@ -1031,55 +1160,14 @@ class AlertmanagerSilencesBl:
         self._require_alertmanager(provider)
         source_labels, source_fingerprint = self._source_identity(alert)
 
-        existing_silences = self._known_silences(
-            fingerprint,
-            alert.provider_id,
-            (
-                AlertmanagerSilenceState.CREATING.value,
-                AlertmanagerSilenceState.ACTIVE.value,
-                AlertmanagerSilenceState.DELETE_PENDING.value,
-            ),
-        )
-        now = datetime.now(timezone.utc)
-        duplicate = next(
-            (
-                silence
-                for silence in existing_silences
-                if self._as_utc(silence.ends_at) > now
-            ),
-            None,
-        )
+        duplicate = self._find_unexpired_operation(fingerprint, alert.provider_id)
         if duplicate:
-            state_metadata = {
-                AlertmanagerSilenceState.CREATING.value: (
-                    "unknown",
-                    "remote_unknown",
-                    True,
-                ),
-                AlertmanagerSilenceState.ACTIVE.value: (
-                    "active",
-                    "already_synchronized",
-                    False,
-                ),
-                AlertmanagerSilenceState.DELETE_PENDING.value: (
-                    "unknown",
-                    "deletion_pending",
-                    True,
-                ),
-            }
-            remote_state, synchronization_state, retryable = state_metadata[
-                duplicate.state
-            ]
-            raise HTTPException(
-                status_code=409,
-                detail=self._error_detail(
-                    "An active Alertmanager silence already exists for this alert",
-                    duplicate,
-                    remote_state=remote_state,
-                    retryable=retryable,
-                    synchronization_state=synchronization_state,
-                ),
-            )
+            self._raise_duplicate_operation(duplicate)
+
+        self._lock_provider_for_create(alert.provider_id)
+        duplicate = self._find_unexpired_operation(fingerprint, alert.provider_id)
+        if duplicate:
+            self._raise_duplicate_operation(duplicate)
 
         starts_at = datetime.now(timezone.utc)
         ends_at = self._as_utc(request.ends_at)
@@ -1144,7 +1232,7 @@ class AlertmanagerSilencesBl:
                 ),
             ) from None
 
-        self._persist_created_remote_id(silence, str(remote_silence_id))
+        silence = self._persist_created_remote_id(silence, str(remote_silence_id))
 
         try:
             alert_status = self._rebuild_enrichment(

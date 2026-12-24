@@ -1392,3 +1392,84 @@ async def test_redis_lease_renews_during_blocked_reconciliation(monkeypatch):
     finish.set()
     await task
     assert redis._current_value() is None
+
+
+@pytest.mark.parametrize("delete_intent", [False, True])
+def test_import_before_create_response_merges_remote_identity(
+    db_session, monkeypatch, delete_intent
+):
+    _add_provider(db_session)
+    _add_alert(db_session)
+    original = _add_silence(db_session, silence_id=None, state="creating")
+    original.delete_requested = delete_intent
+    original.comment = f"Maintenance\nkeep-operation-id: {original.operation_id}"
+    db_session.add(original)
+    db_session.commit()
+    remote = _remote_silence("external-1", comment=original.comment)
+    remote_map = AlertmanagerSilencesBl._remote_silence_snapshot([remote])
+    bl = AlertmanagerSilencesBl(TENANT_ID, db_session)
+
+    bl._import_remote_alert_silences(
+        "provider-1",
+        [_remote_alert(silenced_by=["external-1"])],
+        remote_map,
+        set(),
+    )
+    assert db_session.query(AlertmanagerSilence).count() == 2
+
+    bl._persist_created_remote_id(original, "external-1")
+    provider = _provider(
+        alerts=[_remote_alert(silenced_by=["external-1"])],
+        silences=[_remote_silence("external-1", comment=original.comment)],
+    )
+    _run_reconciliation(db_session, monkeypatch, {"provider-1": provider})
+
+    db_session.refresh(original)
+    managed = (
+        db_session.query(AlertmanagerSilence)
+        .filter(AlertmanagerSilence.silence_id == "external-1")
+        .one()
+    )
+    assert original.state == "deleted"
+    assert managed.operation_id != original.operation_id
+    assert managed.state == ("deleted" if delete_intent else "active")
+    assert managed.delete_requested is delete_intent
+    assert (
+        db_session.query(AlertmanagerSilence).filter_by(state="creating").count() == 0
+    )
+    _assert_persisted_alert_status(
+        db_session, "firing" if delete_intent else "suppressed"
+    )
+    provider.create_alertmanager_silence.assert_not_called()
+
+
+def test_creating_recovery_merges_existing_remote_identity(db_session):
+    _add_provider(db_session)
+    _add_alert(db_session)
+    original = _add_silence(db_session, silence_id=None, state="creating")
+    original.comment = f"Maintenance\nkeep-operation-id: {original.operation_id}"
+    db_session.add(original)
+    db_session.commit()
+    remote = _remote_silence("external-1", comment=original.comment)
+    remote_map = AlertmanagerSilencesBl._remote_silence_snapshot([remote])
+    bl = AlertmanagerSilencesBl(TENANT_ID, db_session)
+    bl._import_remote_alert_silences(
+        "provider-1",
+        [_remote_alert(silenced_by=["external-1"])],
+        remote_map,
+        set(),
+    )
+
+    bl._recover_creating_operations("provider-1", remote_map)
+
+    db_session.refresh(original)
+    assert original.state == "deleted"
+    assert (
+        db_session.query(AlertmanagerSilence)
+        .filter(AlertmanagerSilence.silence_id == "external-1")
+        .count()
+        == 1
+    )
+    assert (
+        db_session.query(AlertmanagerSilence).filter_by(state="creating").count() == 0
+    )
