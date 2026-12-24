@@ -1194,7 +1194,7 @@ def test_reconciliation_uses_latest_alerts_and_cached_silence_rows(
         event.remove(db_session.bind, "before_cursor_execute", count_queries)
 
     assert latest_sizes == [1]
-    assert silence_selects == 1
+    assert silence_selects == 2
     assert any("join lastalert" in query for query in alert_selects)
 
 
@@ -1573,3 +1573,183 @@ def test_enrichment_write_race_uses_database_lock_and_preserves_independent_stat
 
 def _add_alert_id(session):
     return session.query(Alert).one().id
+
+
+def test_provider_cache_excludes_terminal_history(db_session, monkeypatch):
+    _add_provider(db_session)
+    _add_alert(db_session)
+    for index in range(20):
+        _add_silence(
+            db_session,
+            silence_id=f"deleted-{index}",
+            state="deleted",
+        )
+    _add_silence(db_session, silence_id=None, state="active")
+    provider = _provider()
+    cache_sizes = []
+    original = AlertmanagerSilencesBl._provider_silences
+
+    def track_cache(self, provider_id):
+        rows = original(self, provider_id)
+        cache_sizes.append(len(rows))
+        return rows
+
+    monkeypatch.setattr(AlertmanagerSilencesBl, "_provider_silences", track_cache)
+
+    _run_reconciliation(db_session, monkeypatch, {"provider-1": provider})
+
+    assert set(cache_sizes) == {1}
+
+
+def test_pending_delete_budget_defers_and_rotates_work(db_session, monkeypatch):
+    _add_provider(db_session)
+    _add_alert(db_session)
+    silences = [
+        _add_silence(
+            db_session,
+            silence_id=f"pending-{index}",
+            state="delete_pending",
+        )
+        for index in range(5)
+    ]
+    provider = _provider(
+        silences=[_remote_silence(f"pending-{index}") for index in range(5)]
+    )
+    monkeypatch.setattr(
+        AlertmanagerSilencesBl, "RECONCILIATION_OPERATION_BATCH_SIZE", 2, raising=False
+    )
+    monkeypatch.setattr(AlertmanagerSilencesBl, "_operation_cursors", {}, raising=False)
+
+    _run_reconciliation(db_session, monkeypatch, {"provider-1": provider})
+    assert sum(row.state == "deleted" for row in silences) == 2
+    assert sum(row.state == "delete_pending" for row in silences) == 3
+
+    _run_reconciliation(db_session, monkeypatch, {"provider-1": provider})
+    _run_reconciliation(db_session, monkeypatch, {"provider-1": provider})
+    assert all(row.state == "deleted" for row in silences)
+    assert provider.delete_alertmanager_silence.call_count == 5
+
+
+def test_notification_budget_keeps_deferred_local_work_pending(db_session, monkeypatch):
+    _add_provider(db_session)
+    silences = []
+    for index in range(3):
+        fingerprint = f"keep-{index}"
+        _add_alert(
+            db_session, fingerprint=fingerprint, source_fingerprint=f"source-{index}"
+        )
+        silence = _add_silence(
+            db_session,
+            fingerprint=fingerprint,
+            source_fingerprint=f"source-{index}",
+            silence_id=None,
+            state="active",
+        )
+        silence.local_sync_pending = True
+        db_session.add(silence)
+        silences.append(silence)
+    db_session.commit()
+    provider = _provider()
+    monkeypatch.setattr(
+        AlertmanagerSilencesBl,
+        "RECONCILIATION_NOTIFICATION_BATCH_SIZE",
+        2,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        AlertmanagerSilencesBl, "_notification_cursors", {}, raising=False
+    )
+
+    _run_reconciliation(db_session, monkeypatch, {"provider-1": provider})
+
+    assert sum(not row.local_sync_pending for row in silences) == 2
+    assert sum(row.local_sync_pending for row in silences) == 1
+
+    _run_reconciliation(db_session, monkeypatch, {"provider-1": provider})
+    assert all(not row.local_sync_pending for row in silences)
+    for silence in silences:
+        _assert_persisted_alert_status(db_session, "suppressed", silence.fingerprint)
+
+
+def test_successful_import_survives_later_conflict_and_cache_matches_db(
+    tmp_path, monkeypatch
+):
+    engine = create_engine(
+        f"sqlite:///{tmp_path}/import-conflict.db",
+        connect_args={"check_same_thread": False},
+    )
+    SQLModel.metadata.create_all(engine)
+    monkeypatch.setattr("keep.api.core.db.engine", engine)
+    monkeypatch.setattr("keep.api.core.db_utils.create_db_engine", lambda: engine)
+    with Session(engine) as setup_session:
+        setup_session.add(
+            Tenant(
+                id=TENANT_ID,
+                name="test-tenant",
+                created_by="tests@keephq.dev",
+            )
+        )
+        setup_session.commit()
+        _add_provider(setup_session)
+        _add_alert(setup_session, fingerprint="keep-a", source_fingerprint="source-a")
+        _add_alert(setup_session, fingerprint="keep-b", source_fingerprint="source-b")
+    db_session = Session(engine)
+    provider = _provider(
+        alerts=[
+            _remote_alert(fingerprint="source-a", silenced_by=["silence-a"]),
+            _remote_alert(fingerprint="source-b", silenced_by=["silence-b"]),
+        ],
+        silences=[
+            _remote_silence("silence-a"),
+            _remote_silence("silence-b"),
+        ],
+    )
+    original_flush = db_session.flush
+    flush_count = 0
+    caches = []
+    original_import = AlertmanagerSilencesBl._import_remote_alert_silences
+
+    def conflict_on_second_flush():
+        nonlocal flush_count
+        flush_count += 1
+        if any(
+            getattr(row, "silence_id", None) == "silence-b" for row in db_session.new
+        ):
+            with Session(db_session.bind) as competing_session:
+                _add_silence(
+                    competing_session,
+                    fingerprint="keep-b",
+                    source_fingerprint="source-b",
+                    silence_id="silence-b",
+                    origin="alertmanager",
+                )
+        original_flush()
+
+    def capture_cache(self, *args):
+        affected = original_import(self, *args)
+        caches.append(
+            {
+                row.silence_id
+                for rows in self._silence_cache.values()
+                for row in rows
+                if row.silence_id
+            }
+        )
+        return affected
+
+    monkeypatch.setattr(db_session, "flush", conflict_on_second_flush)
+    monkeypatch.setattr(
+        AlertmanagerSilencesBl, "_import_remote_alert_silences", capture_cache
+    )
+
+    _run_reconciliation(db_session, monkeypatch, {"provider-1": provider})
+
+    persisted = {
+        row.silence_id
+        for row in db_session.query(AlertmanagerSilence).all()
+        if row.silence_id
+    }
+    assert persisted == {"silence-a", "silence-b"}
+    assert caches[-1] == persisted
+    db_session.close()
+    engine.dispose()

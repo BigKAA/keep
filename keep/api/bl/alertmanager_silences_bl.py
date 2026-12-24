@@ -4,7 +4,7 @@ import re
 from datetime import datetime, timezone
 
 from fastapi import HTTPException
-from sqlalchemy import case, update
+from sqlalchemy import case, or_, update
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, select
 
@@ -42,7 +42,11 @@ logger = logging.getLogger(__name__)
 class AlertmanagerSilencesBl:
     ERROR_TEXT_LIMIT = 500
     RECONCILIATION_PROVIDER_BATCH_SIZE = 10
+    RECONCILIATION_OPERATION_BATCH_SIZE = 100
+    RECONCILIATION_NOTIFICATION_BATCH_SIZE = 100
     _provider_cursor = 0
+    _operation_cursors = {}
+    _notification_cursors = {}
 
     def __init__(self, tenant_id: str, session: Session):
         self.tenant_id = tenant_id
@@ -359,20 +363,33 @@ class AlertmanagerSilencesBl:
             raise ValueError("Alertmanager alert is not an object")
         return payload
 
+    def _operational_silence_query(self, provider_id: str):
+        return (
+            select(AlertmanagerSilence)
+            .where(
+                AlertmanagerSilence.tenant_id == self.tenant_id,
+                AlertmanagerSilence.provider_id == provider_id,
+                or_(
+                    AlertmanagerSilence.state.in_(
+                        (
+                            AlertmanagerSilenceState.CREATING.value,
+                            AlertmanagerSilenceState.ACTIVE.value,
+                            AlertmanagerSilenceState.DELETE_PENDING.value,
+                        )
+                    ),
+                    AlertmanagerSilence.local_sync_pending.is_(True),
+                ),
+            )
+            .order_by(
+                AlertmanagerSilence.created_at,
+                AlertmanagerSilence.operation_id,
+            )
+        )
+
     def _provider_silences(self, provider_id: str) -> list[AlertmanagerSilence]:
         if provider_id not in self._silence_cache:
             self._silence_cache[provider_id] = list(
-                self.session.exec(
-                    select(AlertmanagerSilence)
-                    .where(
-                        AlertmanagerSilence.tenant_id == self.tenant_id,
-                        AlertmanagerSilence.provider_id == provider_id,
-                    )
-                    .order_by(
-                        AlertmanagerSilence.created_at,
-                        AlertmanagerSilence.operation_id,
-                    )
-                ).all()
+                self.session.exec(self._operational_silence_query(provider_id)).all()
             )
         return self._silence_cache[provider_id]
 
@@ -516,12 +533,40 @@ class AlertmanagerSilencesBl:
                 )
         return affected
 
+    def _rotating_batch(self, rows, budget, cursors, key):
+        rows = list(rows)
+        if len(rows) <= budget:
+            cursors[key] = 0
+            return rows
+        start = cursors.get(key, 0) % len(rows)
+        cursors[key] = (start + budget) % len(rows)
+        return (rows + rows)[start : start + budget]
+
     def _retry_pending_deletes(
         self, provider, provider_id: str
     ) -> tuple[set[str], set[str]]:
         affected = set()
         deleted_ids = set()
-        for silence in self._provider_silences(provider_id):
+        candidates = [
+            silence
+            for silence in self._provider_silences(provider_id)
+            if silence.state == AlertmanagerSilenceState.DELETE_PENDING.value
+            or (
+                silence.state
+                in (
+                    AlertmanagerSilenceState.CREATING.value,
+                    AlertmanagerSilenceState.ACTIVE.value,
+                )
+                and silence.delete_requested
+            )
+        ]
+        candidates = self._rotating_batch(
+            candidates,
+            self.RECONCILIATION_OPERATION_BATCH_SIZE,
+            self._operation_cursors,
+            (self.tenant_id, provider_id),
+        )
+        for silence in candidates:
             if not (
                 silence.state == AlertmanagerSilenceState.DELETE_PENDING.value
                 or (
@@ -605,7 +650,7 @@ class AlertmanagerSilencesBl:
     def _find_remote_silence(
         self, provider_id: str, fingerprint: str, silence_id: str
     ) -> AlertmanagerSilence | None:
-        return next(
+        cached = next(
             (
                 silence
                 for silence in self._provider_silences(provider_id)
@@ -614,6 +659,12 @@ class AlertmanagerSilencesBl:
             ),
             None,
         )
+        if cached:
+            return cached
+        terminal = self._query_remote_identity(fingerprint, provider_id, silence_id)
+        if terminal:
+            self._provider_silences(provider_id).append(terminal)
+        return terminal
 
     def _import_remote_alert_silences(
         self,
@@ -686,32 +737,29 @@ class AlertmanagerSilencesBl:
                     self.session.add(silence)
                     try:
                         self.session.flush()
+                        self.session.commit()
                         if is_new:
                             self._provider_silences(provider_id).append(silence)
                     except IntegrityError:
                         self.session.rollback()
-                        silence = self.session.exec(
-                            select(AlertmanagerSilence).where(
-                                AlertmanagerSilence.tenant_id == self.tenant_id,
-                                AlertmanagerSilence.provider_id == provider_id,
-                                AlertmanagerSilence.fingerprint == alert.fingerprint,
-                                AlertmanagerSilence.silence_id == silence_id,
-                            )
-                        ).one()
+                        silence = self._query_remote_identity(
+                            alert.fingerprint, provider_id, silence_id
+                        )
                         cached = self._provider_silences(provider_id)
-                        cached[:] = [
-                            item
-                            for item in cached
-                            if item.fingerprint != alert.fingerprint
-                            or item.silence_id != silence_id
-                        ]
-                        cached.append(silence)
+                        cached[:] = list(
+                            self.session.exec(
+                                self._operational_silence_query(provider_id)
+                            ).all()
+                        )
+                        if silence not in cached:
+                            cached.append(silence)
                         self._apply_remote_fields(
                             silence, remote, source_fingerprint=source_fingerprint
                         )
                         self._apply_remote_state(silence, remote)
                         silence.updated_at = datetime.utcnow()
                         self.session.add(silence)
+                        self.session.commit()
                     affected.add(alert.fingerprint)
         self.session.commit()
         return affected
@@ -731,7 +779,34 @@ class AlertmanagerSilencesBl:
             silence.last_error = error_text
             silence.updated_at = datetime.utcnow()
             self.session.add(silence)
+        self.session.execute(
+            update(AlertmanagerSilence)
+            .where(
+                AlertmanagerSilence.tenant_id == self.tenant_id,
+                AlertmanagerSilence.provider_id == provider_id,
+                AlertmanagerSilence.state == AlertmanagerSilenceState.EXPIRED.value,
+            )
+            .values(last_error=error_text, updated_at=datetime.utcnow())
+        )
         self.session.commit()
+
+    def _cap_notification_work(self, provider_id: str, affected: set[str]) -> set[str]:
+        ordered = sorted(affected)
+        batch = self._rotating_batch(
+            ordered,
+            self.RECONCILIATION_NOTIFICATION_BATCH_SIZE,
+            self._notification_cursors,
+            (self.tenant_id, provider_id),
+        )
+        deferred = affected.difference(batch)
+        if deferred:
+            for silence in self._provider_silences(provider_id):
+                if silence.fingerprint in deferred:
+                    silence.local_sync_pending = True
+                    silence.updated_at = datetime.utcnow()
+                    self.session.add(silence)
+            self.session.commit()
+        return set(batch)
 
     def _reconcile_provider(self, provider_row: Provider) -> set[str]:
         provider = ProvidersFactory.get_installed_provider(
@@ -792,7 +867,7 @@ class AlertmanagerSilencesBl:
                 )
             )
         self._record_provider_errors(provider_row.id, errors)
-        return affected
+        return self._cap_notification_work(provider_row.id, affected)
 
     @classmethod
     def _expire_local_silences(cls, session: Session) -> set[tuple[str, str]]:
