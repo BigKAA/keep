@@ -47,6 +47,9 @@ def effective_alertmanager_status(
         if is_suppressing_silence(silence.get("status"), now, ends_at):
             suppressing_states.append(silence["status"])
     if not suppressing_states:
+        previous_status = enrichments.get("alertmanagerPreviousStatus")
+        if enriched_status == AlertStatus.SUPPRESSED.value and previous_status:
+            return str(previous_status)
         return str(enriched_status)
     return effective_alert_status(str(enriched_status), suppressing_states)
 
@@ -234,7 +237,6 @@ def convert_db_alerts_to_dto_alerts(
         with tracer.start_as_current_span("alerts_enrichment"):
             # enrich the alerts with the enrichment data
             for _object in alerts:
-
                 # We may have an Alert only or and Alert with an LastAlertToIncident
                 if isinstance(_object, Alert):
                     alert, alert_to_incident = _object, None

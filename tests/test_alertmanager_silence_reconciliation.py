@@ -245,7 +245,6 @@ def test_expiration_precedes_provider_calls_and_survives_outage_without_new_aler
     def assert_expired_before_request():
         db_session.refresh(silence)
         assert silence.state == "expired"
-        assert _get_enrichment(db_session).enrichments["status"] == "firing"
         raise requests.Timeout("outage " + "x" * 1000)
 
     provider.get_alertmanager_alerts.side_effect = assert_expired_before_request
@@ -1008,3 +1007,72 @@ def test_recovered_creating_delete_error_survives_stale_import(db_session, monke
     assert silence.last_error.startswith("delete failed")
     assert len(silence.last_error) <= AlertmanagerSilencesBl.ERROR_TEXT_LIMIT
     _assert_persisted_alert_status(db_session, "firing")
+
+
+@pytest.mark.parametrize("silence_kind", ["empty", "expired"])
+def test_owned_stale_suppressed_restores_previous_status_in_process_and_dto(
+    db_session, create_alert, monkeypatch, silence_kind
+):
+    fingerprint = "keep-1"
+    monkeypatch.setattr(
+        "keep.api.tasks.process_event_task.get_pusher_client", lambda: MagicMock()
+    )
+    create_alert(
+        fingerprint,
+        AlertStatus.FIRING,
+        datetime.utcnow(),
+        {"source": ["keep"], "sourceLabels": SOURCE_LABELS},
+    )
+    enrichment = _set_silence_enrichment(
+        db_session,
+        silences=_silences_for_status_guard(silence_kind),
+        status="suppressed",
+    )
+    enrichment.enrichments = {
+        **enrichment.enrichments,
+        "alertmanagerPreviousStatus": "acknowledged",
+    }
+    db_session.add(enrichment)
+    db_session.commit()
+    alert = db_session.query(Alert).one()
+
+    dto = convert_db_alerts_to_dto_alerts([alert], session=db_session)[0]
+    processed = _process_incoming_alert(fingerprint, "firing")
+
+    assert dto.status == "acknowledged"
+    assert processed[0].status == "acknowledged"
+
+
+def test_independent_suppressed_without_alertmanager_ownership_is_preserved(db_session):
+    _add_alert(db_session)
+    _set_silence_enrichment(db_session, silences=[], status="suppressed")
+    alert = db_session.query(Alert).one()
+
+    dto = convert_db_alerts_to_dto_alerts([alert], session=db_session)[0]
+
+    assert dto.status == "suppressed"
+
+
+def test_expiration_and_reactivation_in_one_run_rebuild_final_status_once(
+    db_session, monkeypatch
+):
+    _add_provider(db_session)
+    _add_alert(db_session)
+    silence = _add_silence(db_session, ends_at=datetime.utcnow() - timedelta(seconds=1))
+    enrichment = _set_silence_enrichment(db_session, status="suppressed")
+    enrichment.enrichments = {
+        **enrichment.enrichments,
+        "alertmanagerPreviousStatus": "firing",
+    }
+    db_session.add(enrichment)
+    db_session.commit()
+    provider = _provider(
+        alerts=[_remote_alert(silenced_by=["silence-1"])],
+        silences=[_remote_silence("silence-1")],
+    )
+
+    _run_reconciliation(db_session, monkeypatch, {"provider-1": provider})
+
+    db_session.refresh(silence)
+    assert silence.state == "active"
+    _assert_persisted_alert_status(db_session, "suppressed")

@@ -9,6 +9,7 @@ from uuid import UUID
 
 import pytest
 import requests
+from freezegun import freeze_time
 from pydantic import ValidationError
 from sqlalchemy import create_engine, inspect
 from sqlalchemy.orm import Session
@@ -603,7 +604,7 @@ class TestAlertmanagerSilenceAPI:
         assert body["providerId"] == "test"
         assert body["providerType"] == "prometheus"
         assert body["alertmanagerConfigured"] is True
-        assert body["alertStatus"] == "firing"
+        assert body["alertStatus"] == "suppressed"
         assert body["silences"] == [
             {
                 "operationId": str(silence.operation_id),
@@ -1481,3 +1482,95 @@ class TestAlertmanagerSilenceAPI:
         assert detail["synchronizationState"] == "deletion_pending"
         assert detail["retryable"] is True
         provider.create_alertmanager_silence.assert_not_called()
+
+    def test_get_effective_status_includes_resolved_and_restored_independent_status(
+        self, db_session, client, test_app, create_alert, monkeypatch
+    ):
+        fingerprint = _create_source_alert(db_session, create_alert)
+        silence = _add_silence(db_session)
+        _mock_provider(monkeypatch)
+        db_session.add(
+            AlertEnrichment(
+                tenant_id=SINGLE_TENANT_UUID,
+                alert_fingerprint=fingerprint,
+                enrichments={
+                    "status": "resolved",
+                    "alertmanagerSilences": [],
+                },
+            )
+        )
+        db_session.commit()
+
+        resolved_response = client.get(API_PATH.format(fingerprint=fingerprint))
+
+        assert resolved_response.status_code == 200
+        assert resolved_response.json()["alertStatus"] == "resolved"
+
+        silence.ends_at = datetime.utcnow() - timedelta(seconds=1)
+        enrichment = _get_enrichment(db_session)
+        enrichment.enrichments = {
+            "status": "suppressed",
+            "alertmanagerSilences": [],
+            "alertmanagerPreviousStatus": "acknowledged",
+        }
+        db_session.add_all([silence, enrichment])
+        db_session.commit()
+
+        restored_response = client.get(API_PATH.format(fingerprint=fingerprint))
+
+        assert restored_response.status_code == 200
+        assert restored_response.json()["alertStatus"] == "acknowledged"
+
+    @pytest.mark.parametrize(
+        "ends_at,expires_at",
+        [
+            ("2026-12-24T18:30:00+05:30", "2026-12-24T13:01:00Z"),
+            ("2026-12-24T05:30:00-07:00", "2026-12-24T12:31:00Z"),
+        ],
+    )
+    def test_non_utc_end_time_round_trips_as_same_utc_instant(
+        self,
+        db_session,
+        client,
+        test_app,
+        create_alert,
+        monkeypatch,
+        ends_at,
+        expires_at,
+    ):
+        from keep.api.bl.alertmanager_silences_bl import AlertmanagerSilencesBl
+
+        fingerprint = _create_source_alert(db_session, create_alert)
+        provider, _ = _mock_provider(monkeypatch)
+        expected = datetime.fromisoformat(ends_at).astimezone(timezone.utc)
+
+        with freeze_time("2026-12-24T12:00:00Z"):
+            response = client.post(
+                API_PATH.format(fingerprint=fingerprint),
+                json={"endsAt": ends_at, "comment": "Offset maintenance"},
+            )
+
+        assert response.status_code == 201
+        assert (
+            datetime.fromisoformat(response.json()["endsAt"].replace("Z", "+00:00"))
+            == expected
+        )
+        remote_ends_at = provider.create_alertmanager_silence.call_args.kwargs[
+            "ends_at"
+        ]
+        assert remote_ends_at == expected
+        assert remote_ends_at.utcoffset() == timedelta(0)
+
+        silence = db_session.query(AlertmanagerSilence).one()
+        db_session.refresh(silence)
+        assert silence.ends_at == expected.replace(tzinfo=None)
+        with SQLModelSession(db_session.bind) as new_session:
+            persisted = new_session.get(AlertmanagerSilence, silence.operation_id)
+            assert persisted.ends_at == expected.replace(tzinfo=None)
+
+        with freeze_time(expires_at):
+            affected = AlertmanagerSilencesBl._expire_local_silences(db_session)
+
+        db_session.refresh(silence)
+        assert silence.state == "expired"
+        assert affected == {(SINGLE_TENANT_UUID, fingerprint)}

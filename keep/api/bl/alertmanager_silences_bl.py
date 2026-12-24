@@ -842,10 +842,6 @@ class AlertmanagerSilencesBl:
         session = session or get_session_sync()
         try:
             affected = cls._expire_local_silences(session)
-            synced = set()
-            for tenant_id, fingerprint in affected:
-                cls(tenant_id, session)._sync_reconciled_alert(fingerprint)
-                synced.add((tenant_id, fingerprint))
 
             providers = session.exec(
                 select(Provider).where(Provider.type == "prometheus")
@@ -876,13 +872,10 @@ class AlertmanagerSilencesBl:
                         )
                     continue
                 for fingerprint in provider_affected:
-                    key = (provider_row.tenant_id, fingerprint)
-                    affected.add(key)
-                    if key not in synced:
-                        cls(provider_row.tenant_id, session)._sync_reconciled_alert(
-                            fingerprint
-                        )
-                        synced.add(key)
+                    affected.add((provider_row.tenant_id, fingerprint))
+
+            for tenant_id, fingerprint in affected:
+                cls(tenant_id, session)._sync_reconciled_alert(fingerprint)
 
             for tenant_id, fingerprint in affected:
                 cls._notify_reconciled_alert(tenant_id, fingerprint, session)
@@ -991,6 +984,7 @@ class AlertmanagerSilencesBl:
             )
 
         starts_at = datetime.now(timezone.utc)
+        ends_at = self._as_utc(request.ends_at)
         silence = AlertmanagerSilence(
             tenant_id=self.tenant_id,
             provider_id=alert.provider_id,
@@ -1006,7 +1000,7 @@ class AlertmanagerSilencesBl:
                 for name, value in source_labels.items()
             ],
             starts_at=starts_at,
-            ends_at=request.ends_at,
+            ends_at=ends_at,
             origin="keep",
             created_by=user_email,
             comment=request.comment,
@@ -1022,7 +1016,7 @@ class AlertmanagerSilencesBl:
             remote_silence_id = provider.create_alertmanager_silence(
                 matchers=silence.matchers,
                 starts_at=starts_at,
-                ends_at=request.ends_at,
+                ends_at=ends_at,
                 created_by=user_email,
                 comment=silence.comment,
             )
@@ -1097,13 +1091,37 @@ class AlertmanagerSilencesBl:
         alert = self._get_alert(fingerprint)
         provider = self._get_provider(alert)
         silences = self._known_silences(fingerprint, alert.provider_id)
+        now = datetime.now(timezone.utc)
+        suppressing_silences = [
+            silence
+            for silence in silences
+            if is_suppressing_silence(silence.state, now, self._as_utc(silence.ends_at))
+        ]
+        existing = get_enrichment_with_session(
+            session=self.session,
+            tenant_id=self.tenant_id,
+            fingerprint=fingerprint,
+        )
+        independent_status = self._independent_alert_status(
+            alert, existing.enrichments if existing else {}
+        )
+        alert_status = effective_alertmanager_status(
+            alert.event.get("status", AlertStatus.FIRING.value),
+            {
+                "status": independent_status,
+                "alertmanagerSilences": [
+                    self._enrichment_silence_payload(silence)
+                    for silence in suppressing_silences
+                ],
+            },
+        )
         return {
             "providerId": alert.provider_id,
             "providerType": alert.provider_type,
             "alertmanagerConfigured": bool(
                 getattr(provider, "alertmanager_configured", False)
             ),
-            "alertStatus": self._effective_status(alert, []),
+            "alertStatus": alert_status,
             "silences": [self._silence_payload(silence, alert) for silence in silences],
         }
 
