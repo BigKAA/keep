@@ -6,6 +6,10 @@ from fastapi import HTTPException
 from sqlmodel import Session, select
 
 from keep.api.bl.enrichments_bl import EnrichmentsBl
+from keep.api.consts import fingerprints_for_poll_payload
+from keep.api.core.db import get_alerts_by_fingerprint, get_session_sync
+from keep.api.core.dependencies import get_pusher_client
+from keep.api.core.elastic import ElasticClient
 from keep.api.models.action_type import ActionType
 from keep.api.models.alertmanager_silence import (
     AlertmanagerSilenceCreate,
@@ -18,6 +22,7 @@ from keep.api.utils.alertmanager_silence import (
     effective_alert_status,
     is_suppressing_silence,
 )
+from keep.api.utils.enrichment_helpers import convert_db_alerts_to_dto_alerts
 from keep.providers.providers_factory import ProvidersFactory
 
 logger = logging.getLogger(__name__)
@@ -226,6 +231,549 @@ class AlertmanagerSilencesBl:
             action_description=f"Alertmanager silence {action} by {user_email}",
         )
         return alert_status
+
+    @staticmethod
+    def _parse_remote_datetime(value) -> datetime:
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError("Alertmanager timestamp is missing")
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if parsed.tzinfo is None or parsed.utcoffset() is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc)
+
+    @classmethod
+    def _remote_silence_snapshot(cls, payload) -> dict[str, dict]:
+        if not isinstance(payload, list):
+            raise ValueError("Alertmanager silences response is not a list")
+        snapshot = {}
+        for silence in payload:
+            if not isinstance(silence, dict):
+                raise ValueError("Alertmanager silence is not an object")
+            silence_id = silence.get("id")
+            if not isinstance(silence_id, str) or not silence_id.strip():
+                raise ValueError("Alertmanager silence ID is missing")
+            if silence_id in snapshot:
+                raise ValueError("Alertmanager silence ID is duplicated")
+            if not isinstance(silence.get("matchers"), list):
+                raise ValueError("Alertmanager silence matchers are missing")
+            snapshot[silence_id] = {
+                **silence,
+                "_starts_at": cls._parse_remote_datetime(silence.get("startsAt")),
+                "_ends_at": cls._parse_remote_datetime(silence.get("endsAt")),
+            }
+        return snapshot
+
+    @staticmethod
+    def _remote_alert_snapshot(payload) -> list[dict]:
+        if not isinstance(payload, list):
+            raise ValueError("Alertmanager alerts response is not a list")
+        if not all(isinstance(alert, dict) for alert in payload):
+            raise ValueError("Alertmanager alert is not an object")
+        return payload
+
+    def _provider_silences(self, provider_id: str) -> list[AlertmanagerSilence]:
+        return list(
+            self.session.exec(
+                select(AlertmanagerSilence)
+                .where(
+                    AlertmanagerSilence.tenant_id == self.tenant_id,
+                    AlertmanagerSilence.provider_id == provider_id,
+                )
+                .order_by(
+                    AlertmanagerSilence.created_at,
+                    AlertmanagerSilence.operation_id,
+                )
+            ).all()
+        )
+
+    def _latest_provider_alerts(self, provider_id: str) -> list[Alert]:
+        rows = self.session.exec(
+            select(Alert)
+            .where(
+                Alert.tenant_id == self.tenant_id,
+                Alert.provider_id == provider_id,
+            )
+            .order_by(Alert.timestamp.desc())
+        ).all()
+        latest = {}
+        for alert in rows:
+            latest.setdefault(alert.fingerprint, alert)
+        return list(latest.values())
+
+    @staticmethod
+    def _match_remote_alert(
+        local_alerts: list[Alert], remote_alert: dict
+    ) -> Alert | None:
+        remote_fingerprint = remote_alert.get("fingerprint")
+        if isinstance(remote_fingerprint, str) and remote_fingerprint.strip():
+            source_matches = [
+                alert
+                for alert in local_alerts
+                if alert.event.get("sourceFingerprint") == remote_fingerprint
+            ]
+            if len(source_matches) == 1:
+                return source_matches[0]
+            if len(source_matches) > 1:
+                return None
+            keep_matches = [
+                alert
+                for alert in local_alerts
+                if alert.fingerprint == remote_fingerprint
+            ]
+            if len(keep_matches) == 1:
+                return keep_matches[0]
+            if len(keep_matches) > 1:
+                return None
+
+        remote_labels = remote_alert.get("labels")
+        if not isinstance(remote_labels, dict) or not remote_labels:
+            return None
+        label_matches = [
+            alert
+            for alert in local_alerts
+            if alert.event.get("sourceLabels") == remote_labels
+        ]
+        return label_matches[0] if len(label_matches) == 1 else None
+
+    @staticmethod
+    def _apply_remote_fields(
+        silence: AlertmanagerSilence,
+        remote: dict,
+        source_fingerprint: str | None = None,
+    ) -> bool:
+        values = {
+            "source_fingerprint": source_fingerprint or silence.source_fingerprint,
+            "matchers": remote["matchers"],
+            "starts_at": remote["_starts_at"].replace(tzinfo=None),
+            "ends_at": remote["_ends_at"].replace(tzinfo=None),
+            "created_by": remote.get("createdBy") or "alertmanager",
+            "comment": remote.get("comment") or "",
+        }
+        changed = False
+        for field, value in values.items():
+            if getattr(silence, field) != value:
+                setattr(silence, field, value)
+                changed = True
+        return changed
+
+    @staticmethod
+    def _apply_remote_state(silence: AlertmanagerSilence, remote: dict) -> bool:
+        if silence.state in (
+            AlertmanagerSilenceState.DELETE_PENDING.value,
+            AlertmanagerSilenceState.DELETED.value,
+        ):
+            return False
+        state = (
+            AlertmanagerSilenceState.EXPIRED.value
+            if remote["_ends_at"] <= datetime.now(timezone.utc)
+            else AlertmanagerSilenceState.ACTIVE.value
+        )
+        if silence.state == state:
+            return False
+        silence.state = state
+        return True
+
+    def _recover_creating_operations(
+        self, provider_id: str, remote_silences: dict[str, dict]
+    ) -> set[str]:
+        affected = set()
+        for silence in self._provider_silences(provider_id):
+            if (
+                silence.state != AlertmanagerSilenceState.CREATING.value
+                or silence.silence_id
+            ):
+                continue
+            marker = f"keep-operation-id: {silence.operation_id}"
+            matches = [
+                remote
+                for remote in remote_silences.values()
+                if marker in (remote.get("comment") or "")
+            ]
+            if len(matches) != 1:
+                continue
+            remote = matches[0]
+            changed = self._apply_remote_fields(silence, remote)
+            silence.silence_id = remote["id"]
+            changed = self._apply_remote_state(silence, remote) or changed
+            silence.last_error = None
+            silence.updated_at = datetime.utcnow()
+            self.session.add(silence)
+            affected.add(silence.fingerprint)
+            if changed:
+                logger.debug(
+                    "Recovered Alertmanager silence creation",
+                    extra={"operation_id": str(silence.operation_id)},
+                )
+        self.session.commit()
+        return affected
+
+    def _retry_pending_deletes(
+        self, provider, provider_id: str
+    ) -> tuple[set[str], set[str]]:
+        affected = set()
+        deleted_ids = set()
+        for silence in self._provider_silences(provider_id):
+            if silence.state != AlertmanagerSilenceState.DELETE_PENDING.value:
+                continue
+            if not silence.silence_id:
+                silence.last_error = "Remote silence ID is unknown"
+                silence.updated_at = datetime.utcnow()
+                self.session.add(silence)
+                self.session.commit()
+                continue
+            try:
+                provider.delete_alertmanager_silence(silence.silence_id)
+            except Exception as error:
+                silence.last_error = self._error_text(error)
+                silence.updated_at = datetime.utcnow()
+                self.session.add(silence)
+                self.session.commit()
+                continue
+            silence.state = AlertmanagerSilenceState.DELETED.value
+            silence.last_error = None
+            silence.updated_at = datetime.utcnow()
+            self.session.add(silence)
+            self.session.commit()
+            deleted_ids.add(silence.silence_id)
+            affected.add(silence.fingerprint)
+        return affected, deleted_ids
+
+    def _mark_missing_remote_silences_deleted(
+        self, provider_id: str, remote_silences: dict[str, dict]
+    ) -> set[str]:
+        affected = set()
+        for silence in self._provider_silences(provider_id):
+            if (
+                silence.state
+                not in (
+                    AlertmanagerSilenceState.CREATING.value,
+                    AlertmanagerSilenceState.ACTIVE.value,
+                    AlertmanagerSilenceState.DELETE_PENDING.value,
+                )
+                or not silence.silence_id
+                or silence.silence_id in remote_silences
+            ):
+                continue
+            silence.state = AlertmanagerSilenceState.DELETED.value
+            silence.last_error = None
+            silence.updated_at = datetime.utcnow()
+            self.session.add(silence)
+            affected.add(silence.fingerprint)
+        self.session.commit()
+        return affected
+
+    def _update_known_remote_silences(
+        self,
+        provider_id: str,
+        remote_silences: dict[str, dict],
+        deleted_ids: set[str],
+    ) -> set[str]:
+        affected = set()
+        for silence in self._provider_silences(provider_id):
+            remote = remote_silences.get(silence.silence_id)
+            if not remote or silence.silence_id in deleted_ids:
+                continue
+            changed = self._apply_remote_fields(silence, remote)
+            changed = self._apply_remote_state(silence, remote) or changed
+            if not changed:
+                continue
+            silence.updated_at = datetime.utcnow()
+            self.session.add(silence)
+            affected.add(silence.fingerprint)
+        self.session.commit()
+        return affected
+
+    def _import_remote_alert_silences(
+        self,
+        provider_id: str,
+        remote_alerts: list[dict],
+        remote_silences: dict[str, dict],
+        deleted_ids: set[str],
+    ) -> set[str]:
+        affected = set()
+        local_alerts = self._latest_provider_alerts(provider_id)
+        for remote_alert in remote_alerts:
+            status = remote_alert.get("status")
+            silenced_by = status.get("silencedBy") if isinstance(status, dict) else None
+            if not isinstance(silenced_by, list) or not silenced_by:
+                continue
+            alert = self._match_remote_alert(local_alerts, remote_alert)
+            if alert is None:
+                continue
+            for silence_id in silenced_by:
+                if not isinstance(silence_id, str) or silence_id in deleted_ids:
+                    continue
+                remote = remote_silences.get(silence_id)
+                if not remote:
+                    continue
+                silence = self.session.exec(
+                    select(AlertmanagerSilence)
+                    .where(
+                        AlertmanagerSilence.tenant_id == self.tenant_id,
+                        AlertmanagerSilence.provider_id == provider_id,
+                        AlertmanagerSilence.fingerprint == alert.fingerprint,
+                        AlertmanagerSilence.silence_id == silence_id,
+                    )
+                    .order_by(
+                        AlertmanagerSilence.created_at,
+                        AlertmanagerSilence.operation_id,
+                    )
+                ).first()
+                is_new = silence is None
+                if is_new:
+                    silence = AlertmanagerSilence(
+                        tenant_id=self.tenant_id,
+                        provider_id=provider_id,
+                        fingerprint=alert.fingerprint,
+                        source_fingerprint=(
+                            remote_alert.get("fingerprint")
+                            or alert.event.get("sourceFingerprint")
+                            or alert.fingerprint
+                        ),
+                        silence_id=silence_id,
+                        matchers=[],
+                        starts_at=datetime.utcnow(),
+                        ends_at=datetime.utcnow(),
+                        origin="alertmanager",
+                        created_by="alertmanager",
+                        comment="",
+                    )
+                if silence.state == AlertmanagerSilenceState.DELETED.value:
+                    continue
+                changed = self._apply_remote_fields(
+                    silence,
+                    remote,
+                    source_fingerprint=(
+                        remote_alert.get("fingerprint")
+                        or alert.event.get("sourceFingerprint")
+                        or alert.fingerprint
+                    ),
+                )
+                changed = self._apply_remote_state(silence, remote) or changed
+                if silence.state != AlertmanagerSilenceState.DELETE_PENDING.value:
+                    silence.last_error = None
+                if is_new or changed:
+                    silence.updated_at = datetime.utcnow()
+                    self.session.add(silence)
+                    self.session.flush()
+                    affected.add(alert.fingerprint)
+        self.session.commit()
+        return affected
+
+    def _record_provider_errors(self, provider_id: str, errors: list[str]) -> None:
+        if not errors:
+            return
+        error_text = "; ".join(errors)[: self.ERROR_TEXT_LIMIT]
+        for silence in self._provider_silences(provider_id):
+            if silence.state not in (
+                AlertmanagerSilenceState.CREATING.value,
+                AlertmanagerSilenceState.ACTIVE.value,
+                AlertmanagerSilenceState.DELETE_PENDING.value,
+                AlertmanagerSilenceState.EXPIRED.value,
+            ):
+                continue
+            silence.last_error = error_text
+            silence.updated_at = datetime.utcnow()
+            self.session.add(silence)
+        self.session.commit()
+
+    def _reconcile_provider(self, provider_row: Provider) -> set[str]:
+        provider = ProvidersFactory.get_installed_provider(
+            tenant_id=self.tenant_id,
+            provider_id=provider_row.id,
+            provider_type=provider_row.type,
+        )
+        if not getattr(provider, "alertmanager_configured", False):
+            return set()
+
+        remote_alerts = None
+        remote_silences = None
+        errors = []
+        try:
+            remote_alerts = self._remote_alert_snapshot(
+                provider.get_alertmanager_alerts()
+            )
+        except Exception as error:
+            errors.append(f"alerts snapshot: {self._error_text(error)}")
+        try:
+            remote_silences = self._remote_silence_snapshot(
+                provider.get_alertmanager_silences()
+            )
+        except Exception as error:
+            errors.append(f"silences snapshot: {self._error_text(error)}")
+
+        affected = set()
+        if remote_silences is not None:
+            affected.update(
+                self._recover_creating_operations(provider_row.id, remote_silences)
+            )
+        deleted_affected, deleted_ids = self._retry_pending_deletes(
+            provider, provider_row.id
+        )
+        affected.update(deleted_affected)
+
+        if remote_alerts is not None and remote_silences is not None:
+            affected.update(
+                self._mark_missing_remote_silences_deleted(
+                    provider_row.id, remote_silences
+                )
+            )
+            affected.update(
+                self._update_known_remote_silences(
+                    provider_row.id, remote_silences, deleted_ids
+                )
+            )
+            affected.update(
+                self._import_remote_alert_silences(
+                    provider_row.id,
+                    remote_alerts,
+                    remote_silences,
+                    deleted_ids,
+                )
+            )
+        self._record_provider_errors(provider_row.id, errors)
+        return affected
+
+    @classmethod
+    def _expire_local_silences(cls, session: Session) -> set[tuple[str, str]]:
+        now = datetime.now(timezone.utc)
+        rows = session.exec(
+            select(AlertmanagerSilence).where(
+                AlertmanagerSilence.state.in_(
+                    (
+                        AlertmanagerSilenceState.CREATING.value,
+                        AlertmanagerSilenceState.ACTIVE.value,
+                        AlertmanagerSilenceState.DELETE_PENDING.value,
+                    )
+                )
+            )
+        ).all()
+        affected = set()
+        for silence in rows:
+            if cls._as_utc(silence.ends_at) > now:
+                continue
+            silence.state = AlertmanagerSilenceState.EXPIRED.value
+            silence.last_error = None
+            silence.updated_at = datetime.utcnow()
+            session.add(silence)
+            affected.add((silence.tenant_id, silence.fingerprint))
+        if affected:
+            session.commit()
+        return affected
+
+    def _sync_reconciled_alert(self, fingerprint: str) -> None:
+        try:
+            alert = self._get_alert(fingerprint)
+            silences = self._known_silences(fingerprint, alert.provider_id)
+            now = datetime.now(timezone.utc)
+            suppressing = any(
+                is_suppressing_silence(
+                    silence.state, now, self._as_utc(silence.ends_at)
+                )
+                for silence in silences
+            )
+            self._rebuild_enrichment(
+                alert,
+                "system",
+                (
+                    ActionType.ALERTMANAGER_SILENCE
+                    if suppressing
+                    else ActionType.ALERTMANAGER_UNSILENCE
+                ),
+            )
+        except Exception:
+            self.session.rollback()
+            logger.exception(
+                "Failed to rebuild alert after Alertmanager reconciliation",
+                extra={"tenant_id": self.tenant_id, "fingerprint": fingerprint},
+            )
+
+    @staticmethod
+    def _notify_reconciled_alert(
+        tenant_id: str, fingerprint: str, session: Session
+    ) -> None:
+        try:
+            alerts = get_alerts_by_fingerprint(tenant_id, fingerprint, limit=1)
+            if not alerts:
+                return
+            alert_dto = convert_db_alerts_to_dto_alerts(alerts, session=session)[0]
+            try:
+                ElasticClient(tenant_id).index_alert(alert=alert_dto)
+            except Exception:
+                logger.exception(
+                    "Failed to push Alertmanager reconciliation to elasticsearch"
+                )
+            pusher = get_pusher_client()
+            if pusher:
+                try:
+                    pusher.trigger(
+                        f"private-{tenant_id}",
+                        "poll-alerts",
+                        {"fingerprints": fingerprints_for_poll_payload([fingerprint])},
+                    )
+                except Exception:
+                    logger.exception("Failed to tell client to poll alerts")
+        except Exception:
+            logger.exception("Failed to notify about Alertmanager reconciliation")
+
+    @classmethod
+    def run_reconciliation(
+        cls, logger: logging.Logger, session: Session | None = None
+    ) -> None:
+        owns_session = session is None
+        session = session or get_session_sync()
+        try:
+            affected = cls._expire_local_silences(session)
+            synced = set()
+            for tenant_id, fingerprint in affected:
+                cls(tenant_id, session)._sync_reconciled_alert(fingerprint)
+                synced.add((tenant_id, fingerprint))
+
+            providers = session.exec(
+                select(Provider).where(Provider.type == "prometheus")
+            ).all()
+            for provider_row in providers:
+                try:
+                    provider_affected = cls(
+                        provider_row.tenant_id, session
+                    )._reconcile_provider(provider_row)
+                except Exception as error:
+                    session.rollback()
+                    logger.exception(
+                        "Alertmanager reconciliation failed for provider",
+                        extra={
+                            "tenant_id": provider_row.tenant_id,
+                            "provider_id": provider_row.id,
+                            "error_type": type(error).__name__,
+                        },
+                    )
+                    try:
+                        cls(provider_row.tenant_id, session)._record_provider_errors(
+                            provider_row.id, [cls._error_text(error)]
+                        )
+                    except Exception:
+                        session.rollback()
+                        logger.exception(
+                            "Failed to record Alertmanager reconciliation error"
+                        )
+                    continue
+                for fingerprint in provider_affected:
+                    key = (provider_row.tenant_id, fingerprint)
+                    affected.add(key)
+                    if key not in synced:
+                        cls(provider_row.tenant_id, session)._sync_reconciled_alert(
+                            fingerprint
+                        )
+                        synced.add(key)
+
+            for tenant_id, fingerprint in affected:
+                cls._notify_reconciled_alert(tenant_id, fingerprint, session)
+        except Exception:
+            session.rollback()
+            logger.exception("Alertmanager reconciliation failed")
+        finally:
+            if owns_session:
+                session.close()
 
     def create_silence(
         self,
