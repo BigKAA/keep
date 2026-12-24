@@ -415,7 +415,7 @@ export function AlertMenu({
     (installedProvider) =>
       installedProvider.id === alert.providerId &&
       installedProvider.type === "prometheus" &&
-      Boolean(installedProvider.details?.authentication?.alertmanager_url)
+      installedProvider.alertmanager_configured === true
   );
 
   const onDismiss = useCallback(async () => {

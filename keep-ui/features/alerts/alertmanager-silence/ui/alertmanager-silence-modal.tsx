@@ -89,6 +89,7 @@ export function AlertmanagerSilenceModal({
   );
   const [isSubmitting, setIsSubmitting] = useState(false);
   const mutationInFlightRef = useRef(false);
+  const loadGenerationRef = useRef(0);
   const datePickerRef = useRef<DatePicker>(null);
   const commentRef = useRef<HTMLTextAreaElement>(null);
   const id = useId();
@@ -102,15 +103,23 @@ export function AlertmanagerSilenceModal({
   )}/alertmanager-silence`;
 
   const loadSilences = useCallback(async () => {
+    const generation = ++loadGenerationRef.current;
+    setSilences(null);
     setIsLoading(true);
     setLoadError(null);
     try {
       const response = await api.get<AlertmanagerSilencesResponse>(silenceUrl);
-      setSilences(response);
+      if (generation === loadGenerationRef.current) {
+        setSilences(response);
+      }
     } catch (error) {
-      setLoadError(getErrorMessage(error));
+      if (generation === loadGenerationRef.current) {
+        setLoadError(getErrorMessage(error));
+      }
     } finally {
-      setIsLoading(false);
+      if (generation === loadGenerationRef.current) {
+        setIsLoading(false);
+      }
     }
   }, [api, silenceUrl]);
 

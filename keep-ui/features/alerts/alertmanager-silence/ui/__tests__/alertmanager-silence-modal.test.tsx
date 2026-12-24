@@ -8,7 +8,11 @@ import {
 import { toast } from "react-toastify";
 import { AlertmanagerSilenceModal } from "../alertmanager-silence-modal";
 import { AlertMenu } from "@/features/alerts/alert-menu/ui/alert-menu";
-import { AlertDto, Status } from "@/entities/alerts/model/types";
+import {
+  AlertDto,
+  AlertmanagerSilencesResponse,
+  Status,
+} from "@/entities/alerts/model/types";
 import { KeepApiError } from "@/shared/api";
 import { useApi } from "@/shared/lib/hooks/useApi";
 import { useProviders } from "@/utils/hooks/useProviders";
@@ -97,7 +101,7 @@ const activeSilence = {
   providerId: "prometheus-main",
   startsAt: "2026-12-24T10:00:00Z",
   endsAt: "2026-12-25T10:00:00Z",
-  status: "active",
+  status: "active" as const,
   alertStatus: "suppressed",
 };
 
@@ -105,10 +109,9 @@ function installedProvider(overrides: Record<string, unknown> = {}) {
   return {
     id: "prometheus-main",
     type: "prometheus",
+    alertmanager_configured: true,
     details: {
-      authentication: {
-        alertmanager_url: "https://alertmanager.example.com",
-      },
+      authentication: {},
     },
     ...overrides,
   };
@@ -145,6 +148,15 @@ describe("Alertmanager silence menu visibility", () => {
 
   it("shows create and restore actions for the exact configured Prometheus provider", () => {
     renderMenu(installedProvider());
+
+    expect(screen.getByText("Silence in Alertmanager")).toBeInTheDocument();
+    expect(
+      screen.getByText("Restore Alertmanager silence")
+    ).toBeInTheDocument();
+  });
+
+  it("uses the non-secret configured flag without URL or credentials", () => {
+    renderMenu(installedProvider({ details: undefined }));
 
     expect(screen.getByText("Silence in Alertmanager")).toBeInTheDocument();
     expect(
@@ -196,10 +208,10 @@ describe("Alertmanager silence menu visibility", () => {
     ).not.toBeInTheDocument();
   });
 
-  it("hides actions when Alertmanager URL is not configured", () => {
+  it("hides actions when Alertmanager is not configured", () => {
     renderMenu(
       installedProvider({
-        details: { authentication: { alertmanager_url: "" } },
+        alertmanager_configured: false,
       })
     );
 
@@ -549,5 +561,148 @@ describe("AlertmanagerSilenceModal", () => {
     expect(screen.getByText("Alertmanager is unavailable")).toBeInTheDocument();
     expect(screen.getByRole("dialog")).toBeInTheDocument();
     expect(handleClose).not.toHaveBeenCalled();
+  });
+});
+
+
+describe("Alertmanager silence release hardening", () => {
+  beforeEach(() => {
+    mockApi.get.mockReset().mockResolvedValue(emptySilences);
+    mockApi.post.mockReset();
+    mockApi.delete.mockReset();
+    mockAlertsMutator.mockReset().mockResolvedValue(undefined);
+    mockRevalidateMultiple.mockReset().mockResolvedValue(undefined);
+    (toast.success as jest.Mock).mockReset();
+    (toast.warning as jest.Mock).mockReset();
+    (toast.error as jest.Mock).mockReset();
+    (useApi as jest.Mock).mockReturnValue(mockApi);
+    (useRevalidateMultiple as jest.Mock).mockReturnValue(
+      mockRevalidateMultiple
+    );
+  });
+
+  it("clears old data and ignores stale GET responses and finally blocks", async () => {
+    let resolveStale: (value: AlertmanagerSilencesResponse) => void = () => {};
+    let resolveCurrent: (value: AlertmanagerSilencesResponse) => void = () => {};
+    mockApi.get
+      .mockResolvedValueOnce({
+        ...emptySilences,
+        silences: [{ ...activeSilence, silenceId: "old-response" }],
+      })
+      .mockReturnValueOnce(
+        new Promise((resolve) => {
+          resolveStale = resolve;
+        })
+      )
+      .mockReturnValueOnce(
+        new Promise((resolve) => {
+          resolveCurrent = resolve;
+        })
+      );
+    const handleClose = jest.fn();
+    const { rerender } = render(
+      <AlertmanagerSilenceModal
+        alert={alert}
+        isOpen={true}
+        handleClose={handleClose}
+      />
+    );
+    expect(await screen.findByText("old-response")).toBeInTheDocument();
+
+    rerender(
+      <AlertmanagerSilenceModal
+        alert={{ ...alert, fingerprint: "fp-2" }}
+        isOpen={true}
+        handleClose={handleClose}
+      />
+    );
+    await waitFor(() =>
+      expect(screen.queryByText("old-response")).not.toBeInTheDocument()
+    );
+
+    rerender(
+      <AlertmanagerSilenceModal
+        alert={alert}
+        isOpen={true}
+        handleClose={handleClose}
+      />
+    );
+    act(() => {
+      resolveStale({
+        ...emptySilences,
+        silences: [{ ...activeSilence, silenceId: "stale-response" }],
+      });
+    });
+
+    await waitFor(() => expect(mockApi.get).toHaveBeenCalledTimes(3));
+    expect(screen.queryByText("stale-response")).not.toBeInTheDocument();
+    expect(
+      screen.getByText("Loading Alertmanager silences...")
+    ).toBeInTheDocument();
+
+    act(() => {
+      resolveCurrent({
+        ...emptySilences,
+        silences: [{ ...activeSilence, silenceId: "current-response" }],
+      });
+    });
+    expect(await screen.findByText("current-response")).toBeInTheDocument();
+    expect(
+      screen.queryByText("Loading Alertmanager silences...")
+    ).not.toBeInTheDocument();
+  });
+
+  it("allows a second create after success", async () => {
+    mockApi.post.mockResolvedValue(activeSilence);
+    const handleClose = renderModal();
+
+    fillValidForm();
+    fireEvent.click(screen.getByRole("button", { name: "Create silence" }));
+    await waitFor(() => expect(handleClose).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(mockAlertsMutator).toHaveBeenCalledTimes(1));
+
+    fillValidForm();
+    fireEvent.click(screen.getByRole("button", { name: "Create silence" }));
+
+    await waitFor(() => expect(mockApi.post).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(handleClose).toHaveBeenCalledTimes(2));
+  });
+
+  it("allows a second create after request failure", async () => {
+    mockApi.post
+      .mockRejectedValueOnce(new Error("create failed"))
+      .mockResolvedValueOnce(activeSilence);
+    const handleClose = renderModal();
+
+    fillValidForm();
+    fireEvent.click(screen.getByRole("button", { name: "Create silence" }));
+    expect(await screen.findByText("create failed")).toBeInTheDocument();
+
+    fillValidForm();
+    fireEvent.click(screen.getByRole("button", { name: "Create silence" }));
+
+    await waitFor(() => expect(mockApi.post).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(handleClose).toHaveBeenCalledTimes(1));
+  });
+
+  it("allows a second create after invalidation failure", async () => {
+    mockApi.post.mockResolvedValue(activeSilence);
+    mockAlertsMutator.mockRejectedValueOnce(new Error("SWR failed"));
+    const handleClose = renderModal();
+
+    fillValidForm();
+    fireEvent.click(screen.getByRole("button", { name: "Create silence" }));
+    await waitFor(() =>
+      expect(toast.warning).toHaveBeenCalledWith(
+        expect.stringContaining("could not be refreshed"),
+        expect.anything()
+      )
+    );
+
+    fillValidForm();
+    fireEvent.click(screen.getByRole("button", { name: "Create silence" }));
+
+    await waitFor(() => expect(mockApi.post).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(handleClose).toHaveBeenCalledTimes(2));
   });
 });
