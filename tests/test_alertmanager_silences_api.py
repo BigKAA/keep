@@ -1,12 +1,23 @@
 import importlib.util
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest.mock import MagicMock
 from uuid import UUID
 
 import pytest
+import requests
 from pydantic import ValidationError
 from sqlalchemy import create_engine, inspect
 from sqlalchemy.orm import Session
+
+from keep.api.core.dependencies import SINGLE_TENANT_EMAIL, SINGLE_TENANT_UUID
+from keep.api.models.action_type import ActionType
+from keep.api.models.alert import AlertStatus
+from keep.api.models.db.alert import Alert, AlertAudit, AlertEnrichment
+from keep.api.models.db.alertmanager_silence import AlertmanagerSilence
+from keep.api.models.db.provider import Provider
+from keep.api.models.db.tenant import Tenant
+from tests.fixtures.client import client, test_app  # noqa: F401
 
 
 MIGRATION_PATH = (
@@ -306,3 +317,639 @@ def test_migration_upgrade_supports_persistent_round_trip():
         assert silence.operation_id is not None
         assert silence.silence_id == "remote-id"
         assert silence.matchers == [{"name": "severity", "value": "critical"}]
+
+
+API_PATH = "/alerts/{fingerprint}/alertmanager-silence"
+_DEFAULT_SOURCE_LABELS = object()
+
+
+def _add_provider(
+    db_session,
+    tenant_id=SINGLE_TENANT_UUID,
+    provider_id="test",
+    provider_type="prometheus",
+):
+    provider = Provider(
+        id=provider_id,
+        tenant_id=tenant_id,
+        name=provider_id,
+        description=None,
+        type=provider_type,
+        installed_by="tests@keephq.dev",
+        installation_time=datetime.utcnow(),
+        configuration_key=f"{tenant_id}_{provider_type}_{provider_id}",
+        validatedScopes={},
+        provider_metadata={},
+    )
+    db_session.add(provider)
+    db_session.commit()
+    return provider
+
+
+def _create_source_alert(
+    db_session,
+    create_alert,
+    fingerprint="keep-fingerprint",
+    status=AlertStatus.FIRING,
+    tenant_id=SINGLE_TENANT_UUID,
+    source_labels=_DEFAULT_SOURCE_LABELS,
+    source_fingerprint="source-fingerprint",
+    with_provider=True,
+):
+    if with_provider:
+        _add_provider(db_session, tenant_id=tenant_id)
+    create_alert(
+        fingerprint,
+        status,
+        datetime.utcnow(),
+        {
+            "source": ["keep"],
+            "severity": "critical",
+            "sourceLabels": (
+                {"AlertName": "HighCPU", "environment": "Production"}
+                if source_labels is _DEFAULT_SOURCE_LABELS
+                else source_labels
+            ),
+            "sourceFingerprint": source_fingerprint,
+        },
+        tenant_id=tenant_id,
+    )
+    db_session.query(Alert).filter(
+        Alert.tenant_id == tenant_id, Alert.fingerprint == fingerprint
+    ).update({"provider_type": "prometheus"})
+    db_session.commit()
+    return fingerprint
+
+
+def _add_silence(
+    db_session,
+    fingerprint="keep-fingerprint",
+    state="active",
+    silence_id="remote-uuid",
+    tenant_id=SINGLE_TENANT_UUID,
+    provider_id="test",
+    ends_at=None,
+):
+    now = datetime.utcnow()
+    silence = AlertmanagerSilence(
+        tenant_id=tenant_id,
+        provider_id=provider_id,
+        fingerprint=fingerprint,
+        source_fingerprint="source-fingerprint",
+        silence_id=silence_id,
+        matchers=[
+            {
+                "name": "AlertName",
+                "value": "HighCPU",
+                "isRegex": False,
+                "isEqual": True,
+            }
+        ],
+        starts_at=now - timedelta(minutes=5),
+        ends_at=ends_at or now + timedelta(hours=1),
+        origin="keep",
+        state=state,
+        created_by=SINGLE_TENANT_EMAIL,
+        comment="Planned maintenance",
+    )
+    db_session.add(silence)
+    db_session.commit()
+    db_session.refresh(silence)
+    return silence
+
+
+def _add_suppression_enrichment(db_session, fingerprint="keep-fingerprint"):
+    enrichment = AlertEnrichment(
+        tenant_id=SINGLE_TENANT_UUID,
+        alert_fingerprint=fingerprint,
+        enrichments={
+            "status": "suppressed",
+            "alertmanagerSilences": [{"silenceId": "remote-uuid", "status": "active"}],
+        },
+    )
+    db_session.add(enrichment)
+    db_session.commit()
+    return enrichment
+
+
+def _get_enrichment(db_session, fingerprint="keep-fingerprint"):
+    return (
+        db_session.query(AlertEnrichment)
+        .filter(
+            AlertEnrichment.tenant_id == SINGLE_TENANT_UUID,
+            AlertEnrichment.alert_fingerprint == fingerprint,
+        )
+        .one_or_none()
+    )
+
+
+def _create_payload():
+    return {
+        "endsAt": (datetime.now(timezone.utc) + timedelta(hours=3)).isoformat(),
+        "comment": "Planned maintenance",
+    }
+
+
+def _mock_provider(monkeypatch, configured=True):
+    provider = MagicMock()
+    provider.alertmanager_configured = configured
+    provider.create_alertmanager_silence.return_value = "remote-uuid"
+    factory = MagicMock(return_value=provider)
+    from keep.providers.providers_factory import ProvidersFactory
+
+    monkeypatch.setattr(ProvidersFactory, "get_installed_provider", factory)
+    return provider, factory
+
+
+@pytest.mark.parametrize("test_app", ["NO_AUTH"], indirect=True)
+class TestAlertmanagerSilenceAPI:
+    @pytest.fixture(autouse=True)
+    def auth_headers(self, client):
+        client.headers.update({"x-api-key": "some-key"})
+
+    def test_create_persists_exact_matchers_and_suppresses_without_side_effects(
+        self, db_session, client, test_app, create_alert, monkeypatch
+    ):
+        fingerprint = _create_source_alert(db_session, create_alert)
+        provider, factory = _mock_provider(monkeypatch)
+        pusher = MagicMock()
+        elastic = MagicMock()
+        workflow_manager = MagicMock()
+        monkeypatch.setattr("keep.api.routes.alerts.get_pusher_client", lambda: pusher)
+        monkeypatch.setattr("keep.api.routes.alerts.ElasticClient", elastic)
+        monkeypatch.setattr(
+            "keep.api.routes.alerts.WorkflowManager.get_instance", workflow_manager
+        )
+        alert_count = db_session.query(Alert).count()
+        payload = {
+            **_create_payload(),
+            "startsAt": "2020-01-01T00:00:00Z",
+            "createdBy": "caller-supplied@example.com",
+        }
+
+        response = client.post(API_PATH.format(fingerprint=fingerprint), json=payload)
+
+        assert response.status_code == 201
+        body = response.json()
+        assert body["status"] == "active"
+        assert body["silenceId"] == "remote-uuid"
+        assert body["fingerprint"] == fingerprint
+        assert body["providerId"] == "test"
+        assert body["alertStatus"] == "suppressed"
+        assert datetime.fromisoformat(
+            body["endsAt"].replace("Z", "+00:00")
+        ) == datetime.fromisoformat(payload["endsAt"])
+        assert (
+            datetime.fromisoformat(body["startsAt"].replace("Z", "+00:00")).tzinfo
+            is not None
+        )
+        factory.assert_called_once_with(
+            tenant_id=SINGLE_TENANT_UUID,
+            provider_id="test",
+            provider_type="prometheus",
+        )
+
+        create_call = provider.create_alertmanager_silence.call_args
+        assert create_call.kwargs["matchers"] == [
+            {
+                "name": "AlertName",
+                "value": "HighCPU",
+                "isRegex": False,
+                "isEqual": True,
+            },
+            {
+                "name": "environment",
+                "value": "Production",
+                "isRegex": False,
+                "isEqual": True,
+            },
+        ]
+        assert all(
+            matcher["name"] != "fingerprint"
+            for matcher in create_call.kwargs["matchers"]
+        )
+        assert create_call.kwargs["created_by"] == SINGLE_TENANT_EMAIL
+        assert create_call.kwargs["starts_at"].year != 2020
+        assert create_call.kwargs["ends_at"] == datetime.fromisoformat(
+            payload["endsAt"]
+        )
+        operation_id = create_call.kwargs["comment"].split("keep-operation-id: ")[-1]
+        assert UUID(operation_id)
+        assert create_call.kwargs["comment"].startswith("Planned maintenance\n")
+
+        silence = db_session.query(AlertmanagerSilence).one()
+        assert str(silence.operation_id) == operation_id
+        assert silence.silence_id == "remote-uuid"
+        assert silence.state == "active"
+        assert silence.created_by == SINGLE_TENANT_EMAIL
+        assert silence.source_fingerprint == "source-fingerprint"
+        enrichment = _get_enrichment(db_session).enrichments
+        assert enrichment["status"] == "suppressed"
+        assert enrichment["alertmanagerSilences"] == [
+            {
+                "operationId": operation_id,
+                "silenceId": "remote-uuid",
+                "status": "active",
+                "startsAt": body["startsAt"],
+                "endsAt": body["endsAt"],
+            }
+        ]
+        assert "dismissed" not in enrichment
+        assert "dismissUntil" not in enrichment
+        assert db_session.query(Alert).count() == alert_count
+        audit = (
+            db_session.query(AlertAudit)
+            .filter(AlertAudit.action == ActionType.ALERTMANAGER_SILENCE.value)
+            .one()
+        )
+        assert audit.fingerprint == fingerprint
+        assert audit.description == (
+            f"Alertmanager silence created by {SINGLE_TENANT_EMAIL}"
+        )
+        workflow_manager.assert_not_called()
+        pusher.trigger.assert_called_once_with(
+            f"private-{SINGLE_TENANT_UUID}",
+            "poll-alerts",
+            {"fingerprints": [fingerprint]},
+        )
+        elastic.return_value.index_alert.assert_called_once()
+        assert (
+            elastic.return_value.index_alert.call_args.kwargs["alert"].status
+            == AlertStatus.SUPPRESSED.value
+        )
+
+    def test_get_returns_provider_configuration_and_known_silences(
+        self, db_session, client, test_app, create_alert, monkeypatch
+    ):
+        fingerprint = _create_source_alert(db_session, create_alert)
+        silence = _add_silence(db_session)
+        _mock_provider(monkeypatch)
+
+        response = client.get(API_PATH.format(fingerprint=fingerprint))
+
+        assert response.status_code == 200
+        body = response.json()
+        assert body["providerId"] == "test"
+        assert body["providerType"] == "prometheus"
+        assert body["alertmanagerConfigured"] is True
+        assert body["alertStatus"] == "firing"
+        assert body["silences"] == [
+            {
+                "operationId": str(silence.operation_id),
+                "silenceId": "remote-uuid",
+                "fingerprint": fingerprint,
+                "providerId": "test",
+                "startsAt": silence.starts_at.isoformat() + "Z",
+                "endsAt": silence.ends_at.isoformat() + "Z",
+                "status": "active",
+                "alertStatus": "suppressed",
+            }
+        ]
+
+    def test_get_reports_missing_alertmanager_configuration(
+        self, db_session, client, test_app, create_alert, monkeypatch
+    ):
+        fingerprint = _create_source_alert(db_session, create_alert)
+        _mock_provider(monkeypatch, configured=False)
+
+        response = client.get(API_PATH.format(fingerprint=fingerprint))
+
+        assert response.status_code == 200
+        assert response.json()["alertmanagerConfigured"] is False
+        assert response.json()["silences"] == []
+
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            {"endsAt": "2020-01-01T00:00:00Z", "comment": "Past"},
+            {"endsAt": "2999-01-01T00:00:00", "comment": "Naive"},
+            {
+                "endsAt": "2999-01-01T00:00:00Z",
+                "comment": " \t",
+            },
+        ],
+    )
+    def test_create_rejects_invalid_time_or_comment_without_persisting(
+        self, db_session, client, test_app, create_alert, monkeypatch, payload
+    ):
+        fingerprint = _create_source_alert(db_session, create_alert)
+        provider, _ = _mock_provider(monkeypatch)
+
+        response = client.post(API_PATH.format(fingerprint=fingerprint), json=payload)
+
+        assert response.status_code == 422
+        provider.create_alertmanager_silence.assert_not_called()
+        assert db_session.query(AlertmanagerSilence).count() == 0
+
+    def test_create_does_not_cross_tenant_boundaries(
+        self, db_session, client, test_app, create_alert, monkeypatch
+    ):
+        db_session.add(
+            Tenant(id="other-tenant", name="other", created_by="tests@keephq.dev")
+        )
+        db_session.commit()
+        fingerprint = _create_source_alert(
+            db_session, create_alert, tenant_id="other-tenant"
+        )
+        provider, factory = _mock_provider(monkeypatch)
+
+        response = client.post(
+            API_PATH.format(fingerprint=fingerprint), json=_create_payload()
+        )
+
+        assert response.status_code == 404
+        assert response.json()["detail"] == "Alert not found"
+        factory.assert_not_called()
+        provider.create_alertmanager_silence.assert_not_called()
+        assert db_session.query(AlertmanagerSilence).count() == 0
+
+    def test_create_requires_the_exact_installed_provider(
+        self, db_session, client, test_app, create_alert, monkeypatch
+    ):
+        fingerprint = _create_source_alert(
+            db_session, create_alert, with_provider=False
+        )
+        provider, factory = _mock_provider(monkeypatch)
+
+        response = client.post(
+            API_PATH.format(fingerprint=fingerprint), json=_create_payload()
+        )
+
+        assert response.status_code == 404
+        assert response.json()["detail"] == "Provider not found"
+        factory.assert_not_called()
+        provider.create_alertmanager_silence.assert_not_called()
+
+    def test_create_rejects_missing_alertmanager_configuration(
+        self, db_session, client, test_app, create_alert, monkeypatch
+    ):
+        fingerprint = _create_source_alert(db_session, create_alert)
+        provider, _ = _mock_provider(monkeypatch, configured=False)
+
+        response = client.post(
+            API_PATH.format(fingerprint=fingerprint), json=_create_payload()
+        )
+
+        assert response.status_code == 400
+        assert response.json()["detail"]["retryable"] is False
+        provider.create_alertmanager_silence.assert_not_called()
+        assert db_session.query(AlertmanagerSilence).count() == 0
+
+    @pytest.mark.parametrize(
+        "source_labels,source_fingerprint",
+        [(None, "source-fingerprint"), ({"AlertName": "HighCPU"}, None), ({}, "")],
+    )
+    def test_create_rejects_legacy_alerts_without_source_identity(
+        self,
+        db_session,
+        client,
+        test_app,
+        create_alert,
+        monkeypatch,
+        source_labels,
+        source_fingerprint,
+    ):
+        fingerprint = _create_source_alert(
+            db_session,
+            create_alert,
+            source_labels=source_labels,
+            source_fingerprint=source_fingerprint,
+        )
+        provider, _ = _mock_provider(monkeypatch)
+
+        response = client.post(
+            API_PATH.format(fingerprint=fingerprint), json=_create_payload()
+        )
+
+        assert response.status_code == 400
+        assert response.json()["detail"]["retryable"] is False
+        provider.create_alertmanager_silence.assert_not_called()
+        assert db_session.query(AlertmanagerSilence).count() == 0
+
+    def test_create_rejects_duplicate_active_silence(
+        self, db_session, client, test_app, create_alert, monkeypatch
+    ):
+        fingerprint = _create_source_alert(db_session, create_alert)
+        silence = _add_silence(db_session)
+        provider, _ = _mock_provider(monkeypatch)
+
+        response = client.post(
+            API_PATH.format(fingerprint=fingerprint), json=_create_payload()
+        )
+
+        assert response.status_code == 409
+        detail = response.json()["detail"]
+        assert detail["operationId"] == str(silence.operation_id)
+        assert detail["silenceId"] == "remote-uuid"
+        assert detail["localState"] == "active"
+        assert detail["remoteState"] == "active"
+        assert detail["retryable"] is False
+        provider.create_alertmanager_silence.assert_not_called()
+        assert db_session.query(AlertmanagerSilence).count() == 1
+
+    def test_create_timeout_persists_recoverable_operation_without_local_success(
+        self, db_session, client, test_app, create_alert, monkeypatch
+    ):
+        fingerprint = _create_source_alert(db_session, create_alert)
+        provider, _ = _mock_provider(monkeypatch)
+        provider.create_alertmanager_silence.side_effect = requests.Timeout(
+            "secret-password " + "x" * 1000
+        )
+
+        response = client.post(
+            API_PATH.format(fingerprint=fingerprint), json=_create_payload()
+        )
+
+        assert response.status_code == 502
+        detail = response.json()["detail"]
+        assert UUID(detail["operationId"])
+        assert detail["silenceId"] is None
+        assert detail["localState"] == "creating"
+        assert detail["remoteState"] == "unknown"
+        assert detail["retryable"] is True
+        assert "secret-password" not in response.text
+        assert len(response.text) < 1000
+        silence = db_session.query(AlertmanagerSilence).one()
+        assert str(silence.operation_id) == detail["operationId"]
+        assert silence.state == "creating"
+        assert silence.silence_id is None
+        assert len(silence.last_error) <= 500
+        assert _get_enrichment(db_session) is None
+
+    def test_remote_create_success_with_local_failure_is_explicitly_retryable(
+        self, db_session, client, test_app, create_alert, monkeypatch
+    ):
+        fingerprint = _create_source_alert(db_session, create_alert)
+        _mock_provider(monkeypatch)
+        monkeypatch.setattr(
+            "keep.api.bl.enrichments_bl.EnrichmentsBl.enrich_entity",
+            MagicMock(side_effect=RuntimeError("local database unavailable")),
+        )
+
+        response = client.post(
+            API_PATH.format(fingerprint=fingerprint), json=_create_payload()
+        )
+
+        assert response.status_code == 500
+        detail = response.json()["detail"]
+        assert UUID(detail["operationId"])
+        assert detail["silenceId"] == "remote-uuid"
+        assert detail["localState"] == "active"
+        assert detail["remoteState"] == "active"
+        assert detail["synchronizationState"] == "remote_confirmed_local_failed"
+        assert detail["retryable"] is True
+        silence = db_session.query(AlertmanagerSilence).one()
+        assert silence.state == "active"
+        assert silence.silence_id == "remote-uuid"
+        assert silence.last_error == "local database unavailable"
+        assert _get_enrichment(db_session) is None
+
+    def test_delete_confirmed_absence_restores_status_without_dismissal(
+        self, db_session, client, test_app, create_alert, monkeypatch
+    ):
+        fingerprint = _create_source_alert(db_session, create_alert)
+        silence = _add_silence(db_session)
+        _add_suppression_enrichment(db_session)
+        provider, _ = _mock_provider(monkeypatch)
+        pusher = MagicMock()
+        monkeypatch.setattr("keep.api.routes.alerts.get_pusher_client", lambda: pusher)
+
+        response = client.delete(API_PATH.format(fingerprint=fingerprint))
+
+        assert response.status_code == 200
+        assert response.json()["status"] == "deleted"
+        assert response.json()["alertStatus"] == "firing"
+        provider.delete_alertmanager_silence.assert_called_once_with("remote-uuid")
+        db_session.refresh(silence)
+        assert silence.state == "deleted"
+        enrichment = _get_enrichment(db_session).enrichments
+        assert enrichment["status"] == "firing"
+        assert enrichment["alertmanagerSilences"] == []
+        assert "dismissed" not in enrichment
+        assert "dismissUntil" not in enrichment
+        pusher.trigger.assert_called_once_with(
+            f"private-{SINGLE_TENANT_UUID}",
+            "poll-alerts",
+            {"fingerprints": [fingerprint]},
+        )
+        delete_audit = (
+            db_session.query(AlertAudit)
+            .filter(AlertAudit.action == ActionType.ALERTMANAGER_UNSILENCE.value)
+            .one()
+        )
+        assert delete_audit.description == (
+            f"Alertmanager silence deleted by {SINGLE_TENANT_EMAIL}"
+        )
+
+    def test_delete_timeout_keeps_delete_pending_and_suppression_then_retries(
+        self, db_session, client, test_app, create_alert, monkeypatch
+    ):
+        fingerprint = _create_source_alert(db_session, create_alert)
+        silence = _add_silence(db_session)
+        _add_suppression_enrichment(db_session)
+        provider, _ = _mock_provider(monkeypatch)
+        provider.delete_alertmanager_silence.side_effect = requests.Timeout(
+            "secret-password"
+        )
+
+        response = client.delete(API_PATH.format(fingerprint=fingerprint))
+
+        assert response.status_code == 502
+        detail = response.json()["detail"]
+        assert detail["operationId"] == str(silence.operation_id)
+        assert detail["silenceId"] == "remote-uuid"
+        assert detail["localState"] == "delete_pending"
+        assert detail["remoteState"] == "unknown"
+        assert detail["retryable"] is True
+        assert "secret-password" not in response.text
+        db_session.refresh(silence)
+        assert silence.state == "delete_pending"
+        enrichment = _get_enrichment(db_session).enrichments
+        assert enrichment["status"] == "suppressed"
+        assert enrichment["alertmanagerSilences"][0]["status"] == "delete_pending"
+
+        provider.delete_alertmanager_silence.side_effect = None
+        retry_response = client.delete(API_PATH.format(fingerprint=fingerprint))
+
+        assert retry_response.status_code == 200
+        db_session.refresh(silence)
+        assert silence.state == "deleted"
+        assert _get_enrichment(db_session).enrichments["status"] == "firing"
+
+    def test_delete_removes_all_active_creating_and_delete_pending_silences(
+        self, db_session, client, test_app, create_alert, monkeypatch
+    ):
+        fingerprint = _create_source_alert(db_session, create_alert)
+        silences = [
+            _add_silence(db_session, state="active", silence_id="remote-active"),
+            _add_silence(db_session, state="creating", silence_id="remote-creating"),
+            _add_silence(
+                db_session, state="delete_pending", silence_id="remote-pending"
+            ),
+        ]
+        _add_suppression_enrichment(db_session)
+        provider, _ = _mock_provider(monkeypatch)
+
+        response = client.delete(API_PATH.format(fingerprint=fingerprint))
+
+        assert response.status_code == 200
+        assert {
+            call.args[0] for call in provider.delete_alertmanager_silence.call_args_list
+        } == {"remote-active", "remote-creating", "remote-pending"}
+        for silence in silences:
+            db_session.refresh(silence)
+            assert silence.state == "deleted"
+        assert _get_enrichment(db_session).enrichments["status"] == "firing"
+
+    def test_delete_multiple_silences_keeps_suppression_when_one_is_unconfirmed(
+        self, db_session, client, test_app, create_alert, monkeypatch
+    ):
+        fingerprint = _create_source_alert(db_session, create_alert)
+        deleted = _add_silence(db_session, state="active", silence_id="remote-delete")
+        pending = _add_silence(db_session, state="active", silence_id="remote-timeout")
+        _add_suppression_enrichment(db_session)
+        provider, _ = _mock_provider(monkeypatch)
+        provider.delete_alertmanager_silence.side_effect = [None, requests.Timeout()]
+
+        response = client.delete(API_PATH.format(fingerprint=fingerprint))
+
+        assert response.status_code == 502
+        assert provider.delete_alertmanager_silence.call_count == 2
+        db_session.refresh(deleted)
+        db_session.refresh(pending)
+        assert deleted.state == "deleted"
+        assert pending.state == "delete_pending"
+        enrichment = _get_enrichment(db_session).enrichments
+        assert enrichment["status"] == "suppressed"
+        assert enrichment["alertmanagerSilences"] == [
+            {
+                "operationId": str(pending.operation_id),
+                "silenceId": "remote-timeout",
+                "status": "delete_pending",
+                "startsAt": pending.starts_at.isoformat() + "Z",
+                "endsAt": pending.ends_at.isoformat() + "Z",
+            }
+        ]
+
+    def test_create_and_delete_keep_resolved_alert_resolved(
+        self, db_session, client, test_app, create_alert, monkeypatch
+    ):
+        fingerprint = _create_source_alert(
+            db_session, create_alert, status=AlertStatus.RESOLVED
+        )
+        provider, _ = _mock_provider(monkeypatch)
+
+        create_response = client.post(
+            API_PATH.format(fingerprint=fingerprint), json=_create_payload()
+        )
+
+        assert create_response.status_code == 201
+        assert create_response.json()["alertStatus"] == "resolved"
+        assert _get_enrichment(db_session).enrichments["status"] == "resolved"
+
+        delete_response = client.delete(API_PATH.format(fingerprint=fingerprint))
+
+        assert delete_response.status_code == 200
+        assert delete_response.json()["alertStatus"] == "resolved"
+        assert _get_enrichment(db_session).enrichments["status"] == "resolved"
+        provider.delete_alertmanager_silence.assert_called_once_with("remote-uuid")

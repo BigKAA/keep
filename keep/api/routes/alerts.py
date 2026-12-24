@@ -19,6 +19,7 @@ from sqlalchemy_utils import UUIDType
 from sqlmodel import Session
 
 from keep.api.arq_pool import get_pool
+from keep.api.bl.alertmanager_silences_bl import AlertmanagerSilencesBl
 from keep.api.bl.enrichments_bl import EnrichmentsBl
 from keep.api.consts import KEEP_ARQ_QUEUE_BASIC, fingerprints_for_poll_payload
 from keep.api.core.alerts import (
@@ -62,6 +63,7 @@ from keep.api.models.alert import (
     UnEnrichAlertRequestBody,
 )
 from keep.api.models.alert_audit import AlertAuditDto
+from keep.api.models.alertmanager_silence import AlertmanagerSilenceCreate
 from keep.api.models.db.incident import IncidentStatus
 from keep.api.models.db.rule import ResolveOn
 from keep.api.models.facet import FacetOptionsQueryDto
@@ -332,6 +334,91 @@ def get_alert_history(
         },
     )
     return enriched_alerts_dto
+
+
+def _notify_alertmanager_silence_change(
+    tenant_id: str, fingerprint: str, session: Session
+) -> None:
+    alerts = get_alerts_by_fingerprint(tenant_id, fingerprint, limit=1)
+    if not alerts:
+        return
+    enriched_alerts_dto = convert_db_alerts_to_dto_alerts(alerts, session=session)
+    try:
+        elastic_client = ElasticClient(tenant_id)
+        elastic_client.index_alert(alert=enriched_alerts_dto[0])
+    except Exception:
+        logger.exception("Failed to push Alertmanager silence change to elasticsearch")
+
+    pusher_client = get_pusher_client()
+    if pusher_client:
+        try:
+            pusher_client.trigger(
+                f"private-{tenant_id}",
+                "poll-alerts",
+                {"fingerprints": fingerprints_for_poll_payload([fingerprint])},
+            )
+        except Exception:
+            logger.exception("Failed to tell client to poll alerts")
+
+
+@router.post(
+    "/{fingerprint}/alertmanager-silence",
+    description="Create an Alertmanager silence for an alert",
+    status_code=201,
+)
+def create_alertmanager_silence(
+    fingerprint: str,
+    silence: AlertmanagerSilenceCreate,
+    authenticated_entity: AuthenticatedEntity = Depends(
+        IdentityManagerFactory.get_auth_verifier(["write:alert"])
+    ),
+    session: Session = Depends(get_session),
+) -> dict:
+    try:
+        return AlertmanagerSilencesBl(
+            authenticated_entity.tenant_id, session
+        ).create_silence(fingerprint, silence, authenticated_entity.email)
+    finally:
+        _notify_alertmanager_silence_change(
+            authenticated_entity.tenant_id, fingerprint, session
+        )
+
+
+@router.get(
+    "/{fingerprint}/alertmanager-silence",
+    description="Get Alertmanager configuration and silences for an alert",
+)
+def get_alertmanager_silences(
+    fingerprint: str,
+    authenticated_entity: AuthenticatedEntity = Depends(
+        IdentityManagerFactory.get_auth_verifier(["read:alert"])
+    ),
+    session: Session = Depends(get_session),
+) -> dict:
+    return AlertmanagerSilencesBl(authenticated_entity.tenant_id, session).get_silences(
+        fingerprint
+    )
+
+
+@router.delete(
+    "/{fingerprint}/alertmanager-silence",
+    description="Delete all known Alertmanager silences for an alert",
+)
+def delete_alertmanager_silences(
+    fingerprint: str,
+    authenticated_entity: AuthenticatedEntity = Depends(
+        IdentityManagerFactory.get_auth_verifier(["write:alert"])
+    ),
+    session: Session = Depends(get_session),
+) -> dict:
+    try:
+        return AlertmanagerSilencesBl(
+            authenticated_entity.tenant_id, session
+        ).delete_silences(fingerprint, authenticated_entity.email)
+    finally:
+        _notify_alertmanager_silence_change(
+            authenticated_entity.tenant_id, fingerprint, session
+        )
 
 
 @router.delete("", description="Delete alert by finerprint and last received time")
