@@ -925,4 +925,4 @@ Thank you for contributing and continuously making <b>Keep</b> better, <b>you're
 
 This fork (BigKAA/keep) carries additions on top of upstream keephq/keep:
 
-- **dephealth topology provider** (`feature/dephealth-provider` branch, `keep/providers/dephealth_provider/`) — pulls a service dependency topology from `app_dependency_*` metrics exported by [topologymetrics](https://github.com/BigKAA/topologymetrics) (dephealth) SDKs via any Prometheus/VictoriaMetrics-compatible server. Configurable PromQL query and label mapping, deterministic application UUIDs. Upstream proposal: keephq/keep#6835.
+- **dephealth topology provider** (`keep/providers/dephealth_provider/`) - pulls a service dependency topology from `app_dependency_*` metrics exported by [topologymetrics](https://github.com/BigKAA/topologymetrics) (dephealth) SDKs via any Prometheus/VictoriaMetrics-compatible server. Configurable PromQL query and label mapping, deterministic application UUIDs. Included in fork releases since v0.55.0-bk-0.7-rc4. Upstream proposal: keephq/keep#6835.
