@@ -152,7 +152,10 @@ export function TopologyMap({
   const [nodes, setNodes] = useState<TopologyNode[]>([]);
   const [edges, setEdges] = useState<Edge[]>([]);
 
-  const reactFlowInstanceRef = useRef<ReactFlowInstance<TopologyNode, Edge> | null>(null);
+  const reactFlowInstanceRef = useRef<ReactFlowInstance<
+    TopologyNode,
+    Edge
+  > | null>(null);
 
   const highlightNodes = useCallback((nodeIds: string[]) => {
     setNodes((nds) =>
@@ -456,7 +459,11 @@ export function TopologyMap({
   const { useLastAlerts } = useAlerts();
   // a query must be passed: with undefined the SWR key is null and /alerts/query
   // never runs, so alert badges never render on topology nodes
-  const { data: allAlerts } = useLastAlerts({ cel: "", limit: 1000, offset: 0 });
+  const { data: allAlerts } = useLastAlerts({
+    cel: "",
+    limit: 1000,
+    offset: 0,
+  });
 
   useEffect(
     function createAndSetLayoutedNodesAndEdges() {
