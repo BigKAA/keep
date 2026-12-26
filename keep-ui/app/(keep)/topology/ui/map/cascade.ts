@@ -17,7 +17,8 @@ const DOWN_SEVERITIES: Severity[] = [
 function isDown(alerts: AlertDto[]): boolean {
   return alerts.some(
     (alert) =>
-      alert.status === Status.Firing && DOWN_SEVERITIES.includes(alert.severity as Severity)
+      alert.status === Status.Firing &&
+      DOWN_SEVERITIES.includes(alert.severity as Severity)
   );
 }
 
