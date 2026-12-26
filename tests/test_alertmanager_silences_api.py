@@ -267,7 +267,7 @@ def test_migration_upgrade_creates_table_and_indexes_and_downgrade_removes_them(
     engine = create_engine("sqlite:///:memory:")
 
     assert migration.revision == "f3a9c7e21b45"
-    assert migration.down_revision == "67ff7efffed4"
+    assert migration.down_revision == "alert_audit_status_is_dedup"
 
     with engine.connect() as connection:
         from alembic.migration import MigrationContext
