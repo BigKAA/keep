@@ -3,6 +3,46 @@
 All notable changes to this fork (BigKAA/keep) are documented in this file.
 Upstream changes are documented at https://github.com/keephq/keep/releases.
 
+## [0.55.0-bk-0.7-rc3] - 2026-12-26
+
+Release candidate: two-way Alertmanager silence synchronization, on top of
+v0.55.0-bk-0.7-rc2 (the Cards view, label colors and the dotted label keys
+fix stay included).
+
+### Added
+- Prometheus provider: optional Alertmanager connection settings
+  (`alertmanager_url`, `alertmanager_username`, `alertmanager_password`,
+  `alertmanager_verify`). `alertmanager_password` is never returned to the
+  browser; provider responses expose `alertmanager_configured`
+- Alerts: "Silence in Alertmanager" and "Restore Alertmanager silence"
+  actions in the single-alert menu (table and Cards view) for alerts from a
+  Prometheus provider that has an Alertmanager URL configured. A silence
+  requires a future end time and a non-empty comment
+- Alerts: silencing in Keep creates a silence in Alertmanager with exact
+  non-regex matchers built from the original alert labels and sets the local
+  status to `suppressed` only after Alertmanager confirms creation. Restore
+  deletes the remote silences and keeps local suppression if deletion is not
+  confirmed
+- Alerts: periodic two-way reconciliation from the watcher imports silences
+  created in Alertmanager (from `status.silencedBy`, ignoring inhibition),
+  clears suppression when silences expire or are deleted remotely, expires
+  local state on schedule, and retries unconfirmed operations without
+  duplicate remote creations. Resolved events stay resolved, and
+  reconciliation never creates alert events or runs workflows
+- API: authenticated routes `POST`, `GET` and `DELETE`
+  `/alerts/{fingerprint}/alertmanager-silence`, persisted in a new
+  `alertmanagersilence` table (Alembic migration chained after the fork
+  audit migrations)
+
+### Verification
+- Backend silence, provider, audit and comments suites in Docker, plus
+  enrichment and deduplication regressions; ruff 0.11.4 clean
+- Alembic full upgrade head, downgrade and re-upgrade verified on fresh
+  PostgreSQL 16 and MySQL 8 databases; MySQL concurrency races and real Redis
+  Lua lock ownership/renewal verified in Docker
+- Frontend Jest: 86 suites, 922 tests passed (rc2 baseline: 85 suites,
+  900 tests); `tsc --noEmit` and `npm run lint` identical to rc2
+
 ## [0.55.0-bk-0.7-rc2] - 2026-12-26
 
 Release candidate: the Cards view and label colors for the Alerts page, on
