@@ -50,6 +50,8 @@ GROUP_ACTIONS: dict[str, tuple[str, ...]] = {
         "alert status changed by API",
         "alert acknowledged",
         "alert status undone",
+        "Alertmanager silence created",
+        "Alertmanager silence deleted",
     ),
     "comments": (
         "a comment was added to the alert",
@@ -164,7 +166,14 @@ def _group_predicates() -> dict:
                 action.in_(_SHARED_STATUS_ACTIONS),
                 sa.or_(status.is_(None), status.not_in(["firing", "resolved"])),
             ),
-            action.in_(["alert acknowledged", "alert status undone"]),
+            action.in_(
+                [
+                    "alert acknowledged",
+                    "alert status undone",
+                    "Alertmanager silence created",
+                    "Alertmanager silence deleted",
+                ]
+            ),
         ),
         "comments": action.in_(GROUP_ACTIONS["comments"]),
         # "alert enriched" rows are enrichment when is_dedup is not TRUE

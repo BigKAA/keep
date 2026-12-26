@@ -118,6 +118,49 @@ def test_build_groups_filter_matches_only_selected_groups(db_session):
     }
 
 
+def test_build_groups_filter_includes_alertmanager_silence_actions(db_session):
+    from keep.api.core.dependencies import SINGLE_TENANT_UUID
+    from keep.api.models.db.alert import AlertAudit
+
+    rows = [
+        AlertAudit(
+            tenant_id=SINGLE_TENANT_UUID,
+            fingerprint="fp-silence-groups",
+            user_id="operator",
+            action=action,
+            description=action,
+        )
+        for action in (
+            "Alertmanager silence created",
+            "Alertmanager silence deleted",
+        )
+    ]
+    db_session.add_all(rows)
+    db_session.commit()
+
+    status_rows = (
+        db_session.query(AlertAudit)
+        .filter(build_groups_filter(["status"]))
+        .all()
+    )
+    assert {row.action for row in status_rows} == {
+        "Alertmanager silence created",
+        "Alertmanager silence deleted",
+    }
+
+    enrichment_rows = (
+        db_session.query(AlertAudit)
+        .filter(
+            AlertAudit.action.in_(
+                ["Alertmanager silence created", "Alertmanager silence deleted"]
+            ),
+            build_groups_filter(["enrichment"]),
+        )
+        .all()
+    )
+    assert enrichment_rows == []
+
+
 def test_build_groups_filter_with_unknown_ids_is_none():
     # parse_groups rejects unknown ids before this point; an empty filter
     # list means "no condition" and must not match everything
