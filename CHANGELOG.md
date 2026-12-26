@@ -3,6 +3,44 @@
 All notable changes to this fork (BigKAA/keep) are documented in this file.
 Upstream changes are documented at https://github.com/keephq/keep/releases.
 
+## [0.55.0-bk-0.7-rc2] - 2026-12-26
+
+Release candidate: the Cards view and label colors for the Alerts page, on
+top of v0.55.0-bk-0.7-rc1 (its fix stays included). Both features come from
+upstream: issue #7078, PR #7079 and #7080.
+
+### Added
+- Alerts feed: a Cards view next to the table, switched with the Table /
+  Cards buttons in the feed header. The table stays the default, the choice
+  is stored per preset in the browser. A card shows the checkbox, status,
+  name, alert menu, source, age, a two-line description and up to six label
+  badges; the rest of the labels opens from a "+N" button
+- Alerts feed, Cards view: optional sections, chosen with "Section by" in the
+  preset toolbar (the alert severity field, status, source or any label). A
+  section collapses by a click, Enter or Space, Collapse All / Expand All
+  applies to sections, and the section header stays visible while the list
+  scrolls
+- Alert table settings: a "Label colors" tab with color rules per label key
+  (exact values, or a color generated from the value), solid or soft badges,
+  JSON export and import. The settings popover widens from 400 to 600 px.
+  Rules color the label columns of the table and the label badges on cards
+- Alert table: the severity column can be used for grouping
+
+### Fixed
+- Alert table: "Correlate Incident" in the alert detail sidebar selects
+  exactly the opened alert while alerts are grouped (before: the whole group
+  or nothing)
+- Alert table: "Create incidents with AI" started from the incidents pages
+  takes the last alerts of the page while alerts are grouped, and it also
+  works on a cold cache (the URL parameter waits for the first page)
+
+### Known limitations
+- "Section by" does not offer label keys that contain a dot (for example
+  `app.kubernetes.io/name`); the table column for such a key works (fix of
+  v0.55.0-bk-0.7-rc1)
+- The Cards view and the label colors are stored in the browser only: they
+  are not shared between users and are lost when the site data is cleared
+
 ## [0.55.0-bk-0.7-rc1] - 2026-12-26
 
 Release candidate: one fix for the Alerts page, carried from upstream issue
