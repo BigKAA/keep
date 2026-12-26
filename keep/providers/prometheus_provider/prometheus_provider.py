@@ -6,6 +6,7 @@ import dataclasses
 import datetime
 import os
 import uuid as uuid_module
+from copy import deepcopy
 
 import pydantic
 import requests
@@ -44,6 +45,36 @@ class PrometheusProviderAuthConfig:
     verify: bool = dataclasses.field(
         metadata={
             "description": "Verify SSL certificates",
+            "hint": "Set to false to allow self-signed certificates",
+            "sensitive": False,
+        },
+        default=True,
+    )
+    alertmanager_url: pydantic.AnyHttpUrl | None = dataclasses.field(
+        metadata={
+            "description": "Alertmanager server URL",
+            "hint": "https://alertmanager.example.com",
+            "validation": "any_http_url",
+        },
+        default=None,
+    )
+    alertmanager_username: str = dataclasses.field(
+        metadata={
+            "description": "Alertmanager username",
+            "sensitive": False,
+        },
+        default="",
+    )
+    alertmanager_password: str = dataclasses.field(
+        metadata={
+            "description": "Alertmanager password",
+            "sensitive": True,
+        },
+        default="",
+    )
+    alertmanager_verify: bool = dataclasses.field(
+        metadata={
+            "description": "Verify Alertmanager SSL certificates",
             "hint": "Set to false to allow self-signed certificates",
             "sensitive": False,
         },
@@ -95,6 +126,8 @@ receivers:
         )
     ]
     FINGERPRINT_FIELDS = ["fingerprint"]
+    ALERTMANAGER_TIMEOUT = 10
+    ALERTMANAGER_ERROR_TEXT_LIMIT = 500
 
     def __init__(
         self, context_manager: ContextManager, provider_id: str, config: ProviderConfig
@@ -116,6 +149,74 @@ receivers:
         except Exception as e:
             validated_scopes["connectivity"] = str(e)
         return validated_scopes
+
+    @property
+    def alertmanager_configured(self) -> bool:
+        return self.authentication_config.alertmanager_url is not None
+
+    def _alertmanager_request(
+        self, method: str, path: str, allowed_statuses: tuple[int, ...] = (), **kwargs
+    ) -> requests.Response:
+        if not self.alertmanager_configured:
+            raise ValueError("Alertmanager is not configured")
+
+        config = self.authentication_config
+        auth = None
+        if config.alertmanager_username and config.alertmanager_password:
+            auth = HTTPBasicAuth(
+                config.alertmanager_username, config.alertmanager_password
+            )
+
+        response = requests.request(
+            method,
+            f"{str(config.alertmanager_url).rstrip('/')}{path}",
+            auth=auth,
+            verify=config.alertmanager_verify,
+            timeout=self.ALERTMANAGER_TIMEOUT,
+            **kwargs,
+        )
+        if (
+            not 200 <= response.status_code < 300
+            and response.status_code not in allowed_statuses
+        ):
+            error_text = (response.text or "")[: self.ALERTMANAGER_ERROR_TEXT_LIMIT]
+            raise RuntimeError(
+                "Alertmanager request failed with status "
+                f"{response.status_code}: {error_text}"
+            )
+        return response
+
+    def create_alertmanager_silence(
+        self,
+        matchers: list[dict],
+        starts_at: datetime.datetime,
+        ends_at: datetime.datetime,
+        created_by: str,
+        comment: str,
+    ) -> str:
+        response = self._alertmanager_request(
+            "POST",
+            "/api/v2/silences",
+            json={
+                "matchers": matchers,
+                "startsAt": starts_at.isoformat(),
+                "endsAt": ends_at.isoformat(),
+                "createdBy": created_by,
+                "comment": comment,
+            },
+        )
+        return response.json()["silenceID"]
+
+    def delete_alertmanager_silence(self, silence_id: str) -> None:
+        self._alertmanager_request(
+            "DELETE", f"/api/v2/silence/{silence_id}", allowed_statuses=(404,)
+        )
+
+    def get_alertmanager_alerts(self) -> list[dict]:
+        return self._alertmanager_request("GET", "/api/v2/alerts").json()
+
+    def get_alertmanager_silences(self) -> list[dict]:
+        return self._alertmanager_request("GET", "/api/v2/silences").json()
 
     def _query(self, query):
         """
@@ -180,6 +281,8 @@ receivers:
             alerts = event.get("alerts", [event])
 
         for alert in alerts:
+            source_labels = deepcopy(alert.get("labels") or {})
+            source_fingerprint = alert.get("fingerprint")
             raw_id = alert.get("id")
             if raw_id:
                 try:
@@ -218,6 +321,8 @@ receivers:
                 severity=severity,
                 source=["prometheus"],
                 labels=labels,
+                sourceLabels=source_labels,
+                sourceFingerprint=source_fingerprint,
                 annotations=annotations,  # annotations can be used either by alert.annotations.some_annotation or by alert.some_annotation
                 payload=alert,
                 fingerprint=alert.pop("fingerprint", None),

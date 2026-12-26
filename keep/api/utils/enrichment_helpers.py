@@ -1,5 +1,5 @@
 import logging
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Optional
 
 from opentelemetry import trace
@@ -16,9 +16,45 @@ from keep.api.models.alert import (
 )
 from keep.api.models.db.alert import Alert, LastAlertToIncident
 from keep.api.models.incident import IncidentDto
+from keep.api.utils.alertmanager_silence import (
+    effective_alert_status,
+    is_suppressing_silence,
+)
 
 tracer = trace.get_tracer(__name__)
 logger = logging.getLogger(__name__)
+
+
+def effective_alertmanager_status(
+    source_status: str, enrichments: dict, now: datetime | None = None
+) -> str:
+    source_status = getattr(source_status, "value", source_status)
+    enriched_status = enrichments.get("status", source_status)
+    enriched_status = getattr(enriched_status, "value", enriched_status)
+    if str(source_status) == AlertStatus.RESOLVED.value:
+        return AlertStatus.RESOLVED.value
+    silences = enrichments.get("alertmanagerSilences")
+    if not isinstance(silences, list):
+        return str(enriched_status)
+    now = now or datetime.now(timezone.utc)
+    suppressing_states = []
+    for silence in silences:
+        if not isinstance(silence, dict):
+            continue
+        try:
+            ends_at = datetime.fromisoformat(silence["endsAt"].replace("Z", "+00:00"))
+        except (KeyError, TypeError, ValueError):
+            continue
+        if ends_at.tzinfo is None or ends_at.utcoffset() is None:
+            ends_at = ends_at.replace(tzinfo=timezone.utc)
+        if is_suppressing_silence(silence.get("status"), now, ends_at):
+            suppressing_states.append(silence["status"])
+    if not suppressing_states:
+        previous_status = enrichments.get("alertmanagerPreviousStatus")
+        if enriched_status == AlertStatus.SUPPRESSED.value and previous_status:
+            return str(previous_status)
+        return str(enriched_status)
+    return effective_alert_status(str(enriched_status), suppressing_states)
 
 
 def javascript_iso_format(last_received: str) -> str:
@@ -218,7 +254,6 @@ def convert_db_alerts_to_dto_alerts(
                 )
             # enrich the alerts with the enrichment data
             for _object in alerts:
-
                 # We may have an Alert only or and Alert with an LastAlertToIncident
                 if isinstance(_object, Alert):
                     alert, alert_to_incident = _object, None
@@ -231,25 +266,32 @@ def convert_db_alerts_to_dto_alerts(
                 elif alert.alert_enrichment and not with_alert_instance_enrichment:
                     enrichments = alert.alert_enrichment.enrichments
 
-                alert.event.update(enrichments)
+                source_status = alert.event.get("status", AlertStatus.FIRING.value)
+                alert_event = alert.event.copy()
+                alert_event.update(enrichments)
 
                 if with_incidents:
                     if alert._incidents:
-                        alert.event["incident"] = ",".join(
+                        alert_event["incident"] = ",".join(
                             str(incident.id) for incident in alert._incidents
                         )
-                        alert.event["incident_dto"] = [
+                        alert_event["incident_dto"] = [
                             IncidentDto.from_db_incident(incident)
                             for incident in alert._incidents
                         ]
                 try:
                     if alert_to_incident is not None:
-                        alert_dto = AlertWithIncidentLinkMetadataDto.from_db_instance(
-                            alert, alert_to_incident
+                        alert_dto = AlertWithIncidentLinkMetadataDto(
+                            is_created_by_ai=alert_to_incident.is_created_by_ai,
+                            **alert_event,
                         )
                     else:
-                        alert_dto = AlertDto(**alert.event)
+                        alert_dto = AlertDto(**alert_event)
 
+                    if "alertmanagerSilences" in enrichments:
+                        alert_dto.status = effective_alertmanager_status(
+                            source_status, enrichments
+                        )
                     if enrichments:
                         parse_and_enrich_deleted_and_assignees(alert_dto, enrichments)
 

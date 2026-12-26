@@ -54,6 +54,7 @@ from keep.api.utils.enrichment_helpers import (
     calculated_start_firing_time,
     convert_db_alerts_to_dto_alerts,
     calculated_unresolved_counter,
+    effective_alertmanager_status,
 )
 from keep.providers.providers_factory import ProvidersFactory
 from keep.rulesengine.rulesengine import RulesEngine
@@ -189,6 +190,7 @@ def __save_to_db(
         )
 
         for formatted_event in formatted_events:
+            source_status = formatted_event.status
             formatted_event.pushed = True
 
             started_at = started_at_for_fingerprints.get(
@@ -307,6 +309,10 @@ def __save_to_db(
                     if isinstance(value, str):
                         value = value.strip()
                     setattr(formatted_event, enrichment, value)
+                if "alertmanagerSilences" in alert_enrichment.enrichments:
+                    formatted_event.status = effective_alertmanager_status(
+                        source_status, alert_enrichment.enrichments
+                    )
             enriched_formatted_events.append(formatted_event)
 
         logger.info("Checking for incidents to resolve", extra={"tenant_id": tenant_id})

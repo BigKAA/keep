@@ -31,6 +31,35 @@ export enum Status {
   Pending = "pending",
 }
 
+export type AlertmanagerSilenceStatus =
+  | "creating"
+  | "active"
+  | "delete_pending"
+  | "expired"
+  | "deleted";
+
+export interface AlertmanagerSilenceSummaryDto {
+  operationId: string;
+  silenceId: string | null;
+  startsAt: string;
+  endsAt: string;
+  status: AlertmanagerSilenceStatus;
+}
+
+export interface AlertmanagerSilenceDto extends AlertmanagerSilenceSummaryDto {
+  fingerprint: string;
+  providerId: string;
+  alertStatus: string;
+}
+
+export interface AlertmanagerSilencesResponse {
+  providerId: string;
+  providerType: string;
+  alertmanagerConfigured: boolean;
+  alertStatus: string;
+  silences: AlertmanagerSilenceDto[];
+}
+
 export interface AlertDto {
   id: string;
   event_id: string;
@@ -67,6 +96,7 @@ export interface AlertDto {
   incident_dto?: any[];
   alert_query?: string;
   labels?: Record<string, unknown> | null;
+  alertmanagerSilences?: AlertmanagerSilenceSummaryDto[];
 
   // From AlertWithIncidentLinkMetadataDto
   is_created_by_ai?: boolean;

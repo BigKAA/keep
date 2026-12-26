@@ -116,6 +116,7 @@ export interface Provider {
   can_notify: boolean;
   notify_params?: string[];
   type: string;
+  alertmanager_configured?: boolean;
   can_setup_webhook?: boolean;
   webhook_required?: boolean;
   supports_webhook?: boolean;

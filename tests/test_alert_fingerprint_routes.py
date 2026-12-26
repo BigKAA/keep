@@ -21,11 +21,12 @@ declared after it (e.g. /alerts/ns/app/svc/audit would match
 """
 
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from urllib.parse import quote
 
 import pytest
 
+from keep.api.bl.alertmanager_silences_bl import AlertmanagerSilencesBl
 from keep.api.core.db import get_enrichment
 from keep.api.core.dependencies import SINGLE_TENANT_UUID
 from keep.api.models.action_type import ActionType
@@ -157,3 +158,55 @@ def test_assign_works_with_slashed_fingerprint(
     enrichment = get_enrichment(SINGLE_TENANT_UUID, fp)
     assert enrichment is not None
     assert "assignees" in enrichment.enrichments
+
+
+@pytest.mark.parametrize("test_app", ["NO_AUTH"], indirect=True)
+def test_silence_routes_work_with_slashed_fingerprint(
+    db_session, client, test_app, create_alert, monkeypatch
+):
+    fp = "ns/app/svc"
+    create_alert(fp, AlertStatus.FIRING, datetime.now(timezone.utc))
+    calls = []
+
+    monkeypatch.setattr(
+        AlertmanagerSilencesBl,
+        "get_silences",
+        lambda self, fingerprint: {"fingerprint": fingerprint, "silences": []},
+    )
+    monkeypatch.setattr(
+        AlertmanagerSilencesBl,
+        "create_silence",
+        lambda self, fingerprint, silence, user_email: (
+            calls.append(("create", fingerprint)) or {"fingerprint": fingerprint}
+        ),
+    )
+    monkeypatch.setattr(
+        AlertmanagerSilencesBl,
+        "delete_silences",
+        lambda self, fingerprint, user_email: (
+            calls.append(("delete", fingerprint)) or {"fingerprint": fingerprint}
+        ),
+    )
+
+    # Plain slashes, matching buildAlertFingerprintPath in the UI.
+    url = f"/alerts/{fp}/alertmanager-silence"
+
+    get_response = client.get(url, headers=AUTH)
+    assert get_response.status_code == 200
+    assert get_response.json() == {"fingerprint": fp, "silences": []}
+
+    post_response = client.post(
+        url,
+        json={
+            "endsAt": (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(),
+            "comment": "maintenance",
+        },
+        headers=AUTH,
+    )
+    assert post_response.status_code == 201
+    assert post_response.json() == {"fingerprint": fp}
+
+    delete_response = client.delete(url, headers=AUTH)
+    assert delete_response.status_code == 200
+    assert delete_response.json() == {"fingerprint": fp}
+    assert calls == [("create", fp), ("delete", fp)]

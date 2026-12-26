@@ -39,6 +39,8 @@ class ActionType(enum.Enum):
     MAINTENANCE = "Alert is in maintenance window"
     MAINTENANCE_EXPIRED = "Alert has been removed from maintenance window"
     DISMISSAL_EXPIRED = "Alert dismissal expired"
+    ALERTMANAGER_SILENCE = "Alertmanager silence created"
+    ALERTMANAGER_UNSILENCE = "Alertmanager silence deleted"
     INCIDENT_COMMENT = "A comment was added to the incident"
     INCIDENT_ENRICH = "Incident enriched"
     INCIDENT_STATUS_CHANGE = "Incident status changed"

@@ -1,3 +1,4 @@
+import json
 import pytest
 from datetime import datetime
 from unittest.mock import Mock, patch
@@ -377,3 +378,135 @@ class TestInvokeProviderMethod:
         # Assertions
         assert response.status_code == 400
         assert "chat_id is required" in response.json()["detail"]
+
+
+@pytest.mark.parametrize("test_app", ["NO_AUTH"], indirect=True)
+def test_prometheus_provider_dto_redacts_alertmanager_password(
+    db_session, client, test_app, monkeypatch
+):
+    provider = Provider(
+        id="prometheus-secure",
+        tenant_id=SINGLE_TENANT_UUID,
+        name="prometheus-secure",
+        description=None,
+        type="prometheus",
+        installed_by="tests@keephq.dev",
+        installation_time=datetime.utcnow(),
+        configuration_key="prometheus-secure-secret",
+        validatedScopes={},
+        provider_metadata={},
+    )
+    db_session.add(provider)
+    db_session.commit()
+    secret_manager = Mock()
+    secret_manager.read_secret.return_value = {
+        "authentication": {
+            "alertmanager_url": "https://alertmanager.example.com",
+            "alertmanager_username": "alertmanager-user",
+            "alertmanager_password": "secret-password",
+        }
+    }
+    monkeypatch.setattr(
+        "keep.providers.providers_factory.SecretManagerFactory.get_secret_manager",
+        lambda context_manager: secret_manager,
+    )
+
+    client.headers.update({"x-api-key": "some-key"})
+    response = client.get("/providers")
+
+    assert response.status_code == 200
+    installed = next(
+        item
+        for item in response.json()["installed_providers"]
+        if item["id"] == "prometheus-secure"
+    )
+    assert installed["alertmanager_configured"] is True
+    authentication = installed["details"]["authentication"]
+    assert "alertmanager_password" not in authentication
+    assert authentication["alertmanager_username"] == "alertmanager-user"
+    assert "secret-password" not in response.text
+
+
+def test_prometheus_edit_preserves_redacted_alertmanager_password(
+    db_session, monkeypatch
+):
+    from keep.providers.providers_service import ProvidersService
+
+    provider = Provider(
+        id="prometheus-secure",
+        tenant_id=SINGLE_TENANT_UUID,
+        name="prometheus-secure",
+        description=None,
+        type="prometheus",
+        installed_by="tests@keephq.dev",
+        installation_time=datetime.utcnow(),
+        configuration_key="prometheus-secure-secret",
+        validatedScopes={},
+        provider_metadata={},
+    )
+    db_session.add(provider)
+    db_session.commit()
+    secret_manager = Mock()
+    secret_manager.read_secret.return_value = {
+        "authentication": {"alertmanager_password": "secret-password"}
+    }
+    monkeypatch.setattr(
+        "keep.providers.providers_service.SecretManagerFactory.get_secret_manager",
+        lambda context_manager: secret_manager,
+    )
+    provider_instance = Mock()
+    provider_instance.validate_scopes.return_value = {}
+    monkeypatch.setattr(
+        "keep.providers.providers_service.ProvidersFactory.get_provider",
+        lambda *args: provider_instance,
+    )
+
+    result = ProvidersService.update_provider(
+        SINGLE_TENANT_UUID,
+        provider.id,
+        {"alertmanager_url": "https://alertmanager.example.com"},
+        "tests@keephq.dev",
+        db_session,
+    )
+
+    written = json.loads(secret_manager.write_secret.call_args.kwargs["secret_value"])
+    assert written["authentication"]["alertmanager_password"] == "secret-password"
+    assert "alertmanager_password" not in result["details"]["authentication"]
+
+
+
+@pytest.mark.parametrize("test_app", ["NO_AUTH"], indirect=True)
+def test_install_provider_route_redacts_alertmanager_password(
+    db_session, client, test_app, monkeypatch
+):
+    provider_instance = Mock()
+    provider_instance.validate_scopes.return_value = {}
+    provider_instance.get_provider_metadata.return_value = {}
+    provider_instance.is_consumer = False
+    monkeypatch.setattr(
+        "keep.providers.providers_service.ProvidersFactory.get_provider",
+        lambda *args: provider_instance,
+    )
+    secret_manager = Mock()
+    monkeypatch.setattr(
+        "keep.providers.providers_service.SecretManagerFactory.get_secret_manager",
+        lambda context_manager: secret_manager,
+    )
+    client.headers.update({"x-api-key": "some-key"})
+
+    response = client.post(
+        "/providers/install",
+        json={
+            "provider_id": "prometheus",
+            "provider_name": "Prometheus secure",
+            "provider_type": "prometheus",
+            "alertmanager_url": "https://alertmanager.example.com",
+            "alertmanager_password": "secret-password",
+        },
+    )
+
+    assert response.status_code == 200
+    assert "secret-password" not in response.text
+    assert "alertmanager_password" not in response.json()["details"]["authentication"]
+    written = json.loads(secret_manager.write_secret.call_args.kwargs["secret_value"])
+    assert written["authentication"]["alertmanager_password"] == "secret-password"
