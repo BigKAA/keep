@@ -38,9 +38,7 @@ function firingAlert(service: string, severity: Severity): AlertDto {
   } as AlertDto;
 }
 
-function alertsMap(
-  alerts: AlertDto[]
-): Map<string, AlertDto[]> {
+function alertsMap(alerts: AlertDto[]): Map<string, AlertDto[]> {
   const map = new Map<string, AlertDto[]>();
   for (const alert of alerts) {
     const list = map.get(alert.service!) ?? [];
@@ -52,10 +50,7 @@ function alertsMap(
 
 describe("computeCascadeWarnings", () => {
   it("returns empty map when no service is down", () => {
-    const topology = [
-      service("a", ["b"], ["critical"]),
-      service("b", []),
-    ];
+    const topology = [service("a", ["b"], ["critical"]), service("b", [])];
     const alerts = alertsMap([firingAlert("a", Severity.Warning)]);
     expect(computeCascadeWarnings(topology, alerts).size).toBe(0);
   });
