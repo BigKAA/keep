@@ -3,6 +3,18 @@
 All notable changes to this fork (BigKAA/keep) are documented in this file.
 Upstream changes are documented at https://github.com/keephq/keep/releases.
 
+## [0.55.0-bk-0.7-rc1] - 2026-12-26
+
+Release candidate: one fix for the Alerts page, carried from upstream issue
+#7076 (PR #7077).
+
+### Fixed
+- Alert table: a generated column for a label key that contains dots (for
+  example `app.kubernetes.io/name`) now shows the label values instead of
+  empty cells; grouping and sorting by that column work
+- The same fix applies to a dashboard preset widget column and to the source
+  field of the custom severity mapping
+
 ## [0.55.0-bk-0.6] - 2026-12-23
 
 OIDC/OAuth session fixes from upstream issue #7066 and PR #7067.
