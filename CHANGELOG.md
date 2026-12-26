@@ -3,6 +3,41 @@
 All notable changes to this fork (BigKAA/keep) are documented in this file.
 Upstream changes are documented at https://github.com/keephq/keep/releases.
 
+## [0.55.0-bk-0.7-rc4] - 2026-12-26
+
+Release candidate: the fork coverage invariant enforced - the release carries
+every open PR and every fork feature, on top of v0.55.0-bk-0.7-rc3.
+
+### Added
+- Topology: service nodes colored by the highest firing alert severity with a
+  firing-only badge count and a collapsible legend (PR #6838); cascade warnings
+  for services affected by down dependencies (PR #6842); node alert badges
+  render again by passing the alert query (PR #6837)
+- Providers: the dephealth topology provider ships with the fork release
+  (PR #6840): service dependency topology built from `app_dependency_*` metrics
+  over any Prometheus/VictoriaMetrics-compatible server, configurable PromQL
+  query and label mapping, average check latency appended to edge protocols
+
+### Changed
+- Upstream main merged through PR #7067 (OAuth session refresh). The fork
+  carried the same content since bk-0.6, so the merge adds ancestry only; the
+  fork middleware test suite keeps the Auth.js fail-open regression cases
+  (GHSA-8fpg-xm3f-6cx3) on top of the shared URL preservation case
+
+### Fixed
+- E2E: the settings panel column search locator is scoped to the panel-columns
+  section, matching the PR branches #7079/#7080
+
+### Verification
+- Backend pytest in Docker: dephealth provider and providers API (22 passed),
+  audit and comments set (117 passed), silence reconciliation and API
+  (134 passed, 1 skipped)
+- Frontend Jest in Docker: 87 suites, 928 tests passed (rc3 baseline: 86
+  suites, 922 tests; delta = the new cascade test suite); `tsc --noEmit` at the
+  fork baseline (18 errors, all in __tests__)
+- New provider files are ruff 0.11.4, black and isort clean; the cherry-picked
+  topology files were reformatted with prettier 3.5.3 (September PR debt)
+
 ## [0.55.0-bk-0.7-rc3] - 2026-12-26
 
 Release candidate: two-way Alertmanager silence synchronization, on top of
