@@ -1,7 +1,7 @@
 """Add Alertmanager silence persistence
 
 Revision ID: f3a9c7e21b45
-Revises: 67ff7efffed4
+Revises: alert_audit_status_is_dedup
 Create Date: 2026-12-24 09:00:00.000000
 
 """
@@ -11,7 +11,7 @@ from alembic import op
 
 # revision identifiers, used by Alembic.
 revision = "f3a9c7e21b45"
-down_revision = "67ff7efffed4"
+down_revision = "alert_audit_status_is_dedup"
 branch_labels = None
 depends_on = None
 
